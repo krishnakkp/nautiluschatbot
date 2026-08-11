@@ -4,8 +4,8 @@
 require_once __DIR__ . '/DocumentParser.php';
 
 /**
- * Re-ranks FULLTEXT retrieval results so substantive, on-topic answer pages
- * outrank TOC/index hits and pages that only share a single common word.
+ * Re-ranks vector-search (or FULLTEXT fallback) results so substantive,
+ * on-topic answer pages outrank TOC/index hits.
  */
 class ChunkReranker {
 

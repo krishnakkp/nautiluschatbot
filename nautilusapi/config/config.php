@@ -37,13 +37,13 @@ return [
             'gemini' => 'gemini-1.5-pro',
         ],
         'max_tokens'     => 1024,
-        // Fewer chunks → less keyword noise for the LLM.
-        'context_chunks' => 5,
+        // Chunks passed to the LLM after vector search + rerank (top 3).
+        'context_chunks' => 3,
         'chunk_size'     => 500,   // words per chunk
         'chunk_overlap'  => 50,    // words of overlap
     ],
 
-    // OpenAI embeddings for semantic PDF retrieval (works alongside FULLTEXT).
+    // OpenAI embeddings — primary retrieval path (vector search → rerank → LLM).
     'embeddings' => [
         'enabled'    => getenv('EMBEDDING_ENABLED') !== 'false',
         // Prefer EMBEDDING_API_KEY; fall back to OPENAI_API_KEY.
@@ -51,7 +51,8 @@ return [
         'model'      => getenv('EMBEDDING_MODEL') ?: 'text-embedding-3-small',
         // Lower dims = smaller DB + faster cosine on Hostinger.
         'dimensions' => (int) (getenv('EMBEDDING_DIMENSIONS') ?: 512),
-        'top_k'      => (int) (getenv('EMBEDDING_TOP_K') ?: 24),
+        // Vector search candidate pool before reranking.
+        'top_k'      => (int) (getenv('EMBEDDING_TOP_K') ?: 10),
     ],
 
     'mail' => [

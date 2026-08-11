@@ -841,103 +841,85 @@ class ChatController {
     }
 
     /**
+     * Embedding-first retrieval: embed question → vector search (top K) → rerank → top N for LLM.
+     *
      * @return array{for_llm: array<int, array<string, mixed>>, for_fallback: array<int, array<string, mixed>>}
      */
     private function retrieveChunks(string $question, ?array $categoryIds, int $limit, ?array $documentIds = null): array {
         $this->requireChatDeps();
-        $limit      = max(1, $limit);
-        // Fetch extra candidates so reranking can promote substantive pages over TOC hits.
-        $fetchLimit = min($limit * 3, 24);
-        $terms      = $this->extractSearchTerms($question);
+        $cfg         = require __DIR__ . '/../../../config/config.php';
+        $llmLimit    = max(1, $limit);
+        $vectorTopK  = max($llmLimit, (int) ($cfg['embeddings']['top_k'] ?? 10));
 
-        // Require distinctive terms first (e.g. "authority") so common SMS words
-        // like Master/Safety/System cannot dominate natural FULLTEXT ranking.
+        // ── 1. Embed question + vector search (top K chunks) ───────────────
         $chunks = [];
-        if (($terms['required'] ?? '') !== '') {
-            $chunks = $this->searchChunks($terms['required'], $categoryIds, $fetchLimit, 'boolean', $documentIds);
-        }
-
-        $natural = $this->searchChunks($terms['natural'], $categoryIds, $fetchLimit, 'natural', $documentIds);
-        if (!empty($natural)) {
-            $chunks = $this->mergeRetrievalChunks($chunks, $natural);
-        }
-
-        if (empty($chunks) && $terms['boolean'] !== '') {
-            $chunks = $this->searchChunks($terms['boolean'], $categoryIds, $fetchLimit, 'boolean', $documentIds);
-        }
-
-        // Typo-tolerant pass: prefix wildcards recover misspelled words.
-        if (empty($chunks) && ($terms['fuzzy'] ?? '') !== '' && $terms['fuzzy'] !== $terms['boolean']) {
-            $chunks = $this->searchChunks($terms['fuzzy'], $categoryIds, $fetchLimit, 'boolean', $documentIds);
-            if (!empty($chunks)) {
-                Logger::info('[retrieval] fuzzy prefix search matched after exact search failed');
-            }
-        }
-
-        // LIKE: AND first (precise), then OR only as last resort.
-        if (empty($chunks) && !empty($terms['keywords'])) {
-            $chunks = $this->likeSearchChunks($terms['keywords'], $categoryIds, $fetchLimit, 'and', $documentIds);
-        }
-
-        if (empty($chunks) && !empty($terms['keywords'])) {
-            $chunks = $this->likeSearchChunks($terms['keywords'], $categoryIds, $fetchLimit, 'or', $documentIds);
-        }
-
-        // LIKE with typo-tolerant prefixes as the final lexical fallback.
-        if (empty($chunks) && !empty($terms['keywords'])) {
-            $prefixes = array_map(
-                fn($w) => strlen($w) >= 6 ? substr($w, 0, max(4, strlen($w) - 3)) : $w,
-                $terms['keywords']
-            );
-            $chunks = $this->likeSearchChunks($prefixes, $categoryIds, $fetchLimit, 'and', $documentIds);
-            if (empty($chunks)) {
-                $chunks = $this->likeSearchChunks($prefixes, $categoryIds, $fetchLimit, 'or', $documentIds);
-            }
-        }
-
-        // Semantic (OpenAI embeddings) alongside keyword hits.
-        $semantic = [];
+        $usedVector = false;
         try {
-            $semantic = $this->semanticSearchChunks($question, $categoryIds, $documentIds, $fetchLimit);
+            $chunks = $this->semanticSearchChunks($question, $categoryIds, $documentIds, $vectorTopK);
+            $usedVector = !empty($chunks);
         } catch (Throwable $e) {
-            Logger::warn('[retrieval] semantic skipped: ' . $e->getMessage());
+            Logger::warn('[retrieval] vector search failed: ' . $e->getMessage());
         }
-        if (!empty($semantic)) {
-            Logger::info('[retrieval] semantic hits=' . count($semantic));
-            $chunks = $this->mergeRetrievalChunks($chunks, $semantic);
+
+        if ($usedVector) {
+            Logger::info('[retrieval] vector hits=' . count($chunks) . ' top_k=' . $vectorTopK);
+        }
+
+        // Lexical fallback only when embeddings are unavailable or return nothing.
+        if (empty($chunks)) {
+            Logger::info('[retrieval] vector search empty — keyword fallback');
+            $chunks = $this->keywordSearchChunks($question, $categoryIds, $documentIds, $vectorTopK);
         }
 
         $chunks = $this->filterUsefulChunks($chunks);
+        if (empty($chunks)) {
+            return ['for_llm' => [], 'for_fallback' => []];
+        }
 
-        // Keep pre-TOC list for source fallback (reranked, TOC not yet removed).
+        // Keep full vector pool for source attribution before TOC trim.
         $forFallback = $chunks;
 
-        // Drop TOC/index chunks — they keyword-match but lack answer prose.
+        // Drop TOC/index chunks — they match vectors/keywords but lack answer prose.
         $chunks = array_values(array_filter(
             $chunks,
             fn($c) => !DocumentParser::isTableOfContentsChunk($c['content'] ?? '')
         ));
+        if (empty($chunks) && !empty($forFallback)) {
+            Logger::info('[retrieval] TOC filter emptied LLM set — promoting non-TOC from vector pool');
+            $chunks = array_values(array_filter(
+                $forFallback,
+                fn($c) => !DocumentParser::isTableOfContentsChunk($c['content'] ?? '')
+            ));
+            if (empty($chunks)) {
+                $chunks = $forFallback;
+            }
+        }
 
-        // Re-rank: boost on-topic explanatory paragraphs, penalise keyword-only pages.
-        $reranker = new ChunkReranker();
+        // ── 2. Rerank top K candidates ─────────────────────────────────────
+        $reranker    = new ChunkReranker();
         $forFallback = $reranker->rerank($forFallback, $question);
         $chunks      = $reranker->rerank($chunks, $question);
 
-        // Drop weak topic overlap before the LLM sees the context.
-        $forFallback = $reranker->filterWeakTopicChunks($forFallback, $question);
-        $chunks      = $reranker->filterWeakTopicChunks($chunks, $question);
+        // Lexical-only retrieval still needs topic filters; vector hits are already similarity-scored.
+        if (!$usedVector) {
+            $forFallback = $reranker->filterWeakTopicChunks($forFallback, $question);
+            $chunks      = $reranker->filterWeakTopicChunks($chunks, $question);
+        }
 
-        $forLlm = array_slice($chunks, 0, $limit);
-        $forFallback = array_slice($forFallback, 0, $limit);
+        // ── 3. Top 3 (configurable) to LLM; keep top K for citations ───────
+        $forLlm      = array_slice($chunks, 0, $llmLimit);
+        $forFallback = array_slice($forFallback, 0, $vectorTopK);
 
         $forLlm = array_values(array_map(fn($chunk, $index) => $this->normalizeChunk($chunk, $index), $forLlm, array_keys($forLlm)));
         $forFallback = array_values(array_map(fn($chunk, $index) => $this->normalizeChunk($chunk, $index), $forFallback, array_keys($forFallback)));
 
         Logger::info("[retrieval]\n"
+            . 'pipeline=embed→vector→rerank→llm' . "\n"
             . 'question=' . mb_substr($question, 0, 80) . "\n"
             . 'category_ids=' . ($categoryIds ? implode(',', $categoryIds) : 'all') . "\n"
-            . 'retrieved_chunk_count=' . count($forFallback) . "\n"
-            . 'after_toc_filter_count=' . count($forLlm) . "\n"
+            . 'vector_top_k=' . $vectorTopK . "\n"
+            . 'llm_chunk_count=' . count($forLlm) . "\n"
+            . 'fallback_chunk_count=' . count($forFallback) . "\n"
             . "Retrieved chunks:\n"
             . $this->formatChunkLog($forFallback));
 
@@ -945,6 +927,48 @@ class ChatController {
             'for_llm'       => $forLlm,
             'for_fallback'  => $forFallback,
         ];
+    }
+
+    /**
+     * FULLTEXT / LIKE fallback when vector search is unavailable.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function keywordSearchChunks(
+        string $question,
+        ?array $categoryIds,
+        ?array $documentIds,
+        int $limit
+    ): array {
+        $terms = $this->extractSearchTerms($question);
+        $chunks = [];
+
+        if (($terms['required'] ?? '') !== '') {
+            $chunks = $this->searchChunks($terms['required'], $categoryIds, $limit, 'boolean', $documentIds);
+        }
+
+        $natural = $this->searchChunks($terms['natural'], $categoryIds, $limit, 'natural', $documentIds);
+        if (!empty($natural)) {
+            $chunks = $this->mergeRetrievalChunks($chunks, $natural);
+        }
+
+        if (empty($chunks) && $terms['boolean'] !== '') {
+            $chunks = $this->searchChunks($terms['boolean'], $categoryIds, $limit, 'boolean', $documentIds);
+        }
+
+        if (empty($chunks) && ($terms['fuzzy'] ?? '') !== '' && $terms['fuzzy'] !== $terms['boolean']) {
+            $chunks = $this->searchChunks($terms['fuzzy'], $categoryIds, $limit, 'boolean', $documentIds);
+        }
+
+        if (empty($chunks) && !empty($terms['keywords'])) {
+            $chunks = $this->likeSearchChunks($terms['keywords'], $categoryIds, $limit, 'and', $documentIds);
+        }
+
+        if (empty($chunks) && !empty($terms['keywords'])) {
+            $chunks = $this->likeSearchChunks($terms['keywords'], $categoryIds, $limit, 'or', $documentIds);
+        }
+
+        return $chunks;
     }
 
     private function normalizeChunk(array $chunk, int $index): array {

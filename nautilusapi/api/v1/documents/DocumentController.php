@@ -514,7 +514,10 @@ class DocumentController {
                     if ($chunkId > 0) {
                         try {
                             require_once __DIR__ . '/../../../services/EmbeddingService.php';
-                            (new EmbeddingService())->embedAndStoreChunk($chunkId, $chunk);
+                            $ok = (new EmbeddingService())->embedAndStoreChunk($chunkId, $chunk);
+                            if (!$ok) {
+                                Logger::warn('Embedding returned false for chunk ' . $chunkId . ' (chunk saved with embedding=NULL)');
+                            }
                         } catch (Throwable $e) {
                             Logger::warn('Embedding failed for chunk ' . $chunkId . ': ' . $e->getMessage());
                         }
