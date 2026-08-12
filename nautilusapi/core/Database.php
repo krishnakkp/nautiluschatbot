@@ -44,6 +44,11 @@ class Database {
         return self::$instance;
     }
 
+    /** Drop the cached PDO so the next getInstance() opens a new connection. */
+    public static function reconnect(): void {
+        self::$instance = null;
+    }
+
     public static function query(string $sql, array $params = []): array {
         $stmt = self::getInstance()->prepare($sql);
         $stmt->execute($params);

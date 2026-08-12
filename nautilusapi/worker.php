@@ -89,7 +89,10 @@ function processJobs(): void {
                     );
                     if ($chunkId > 0) {
                         try {
-                            (new EmbeddingService())->embedAndStoreChunk($chunkId, $chunk);
+                            $ok = (new EmbeddingService())->embedAndStoreChunk($chunkId, $chunk);
+                            if (!$ok) {
+                                Logger::warn('Worker: embedding returned false for chunk ' . $chunkId . ' (embedding=NULL)');
+                            }
                         } catch (Throwable $e) {
                             Logger::warn('Worker: embedding failed for chunk ' . $chunkId . ': ' . $e->getMessage());
                         }

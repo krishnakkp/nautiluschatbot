@@ -14,7 +14,7 @@ require_once __DIR__ . '/../core/Logger.php';
  * the chunk(s) with the highest textual overlap — excluding TOC/index chunks.
  *
  * Flow:
- *   retrieveChunks() → LLM generates answer → attribute(answer, chunks)
+ *   retrieveChunks() [embed → vector top-K → rerank → top-3] → LLM → attribute(answer, chunks)
  *   → score each non-TOC chunk vs answer → pick best overlap → return page_number
  */
 class SourceAttributor {

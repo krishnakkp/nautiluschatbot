@@ -5,11 +5,8 @@ require_once __DIR__ . '/../core/Logger.php';
 require_once __DIR__ . '/../core/Database.php';
 
 /**
- * OpenAI text embeddings for semantic chunk retrieval...
+ * OpenAI text embeddings for semantic chunk retrieval.
  */
-
-
- 
 class EmbeddingService {
     private string $apiKey;
     private string $model;
@@ -24,6 +21,15 @@ class EmbeddingService {
         $this->model      = (string) ($emb['model'] ?? 'text-embedding-3-small');
         $this->dimensions = (int) ($emb['dimensions'] ?? 512);
         $this->enabled    = !empty($emb['enabled']) && $this->apiKey !== '';
+
+        if (!$this->enabled) {
+            Logger::warn(
+                '[embedding] service DISABLED'
+                . ' config_enabled=' . (!empty($emb['enabled']) ? '1' : '0')
+                . ' api_key_len=' . strlen($this->apiKey)
+                . ' (need EMBEDDING_API_KEY or OPENAI_API_KEY in Hostinger nautilusapi/.env)'
+            );
+        }
     }
 
     public function isEnabled(): bool {
@@ -46,6 +52,11 @@ class EmbeddingService {
      */
     public function embedMany(array $texts): array {
         if (!$this->enabled || empty($texts)) {
+            Logger::warn(
+                '[embedding] embedMany skipped'
+                . ' enabled=' . ($this->enabled ? '1' : '0')
+                . ' count=' . count($texts)
+            );
             return array_fill(0, count($texts), null);
         }
 
@@ -64,6 +75,13 @@ class EmbeddingService {
             'input'      => array_values($cleaned),
             'dimensions' => $this->dimensions,
         ]);
+
+        Logger::info(
+            '[embedding] API request model=' . $this->model
+            . ' dims=' . $this->dimensions
+            . ' inputs=' . count($cleaned)
+            . ' body_bytes=' . strlen((string) $body)
+        );
 
         $ch = curl_init('https://api.openai.com/v1/embeddings');
         curl_setopt_array($ch, [
@@ -84,13 +102,19 @@ class EmbeddingService {
         curl_close($ch);
 
         if ($error || $httpCode >= 400 || !$response) {
-            Logger::error("Embedding API error HTTP $httpCode: $error | $response");
+            Logger::error(
+                "[embedding] API error HTTP $httpCode curl_error=$error body_preview="
+                . mb_substr((string) $response, 0, 400)
+            );
             return array_fill(0, count($texts), null);
         }
+
+        Logger::info('[embedding] API ok HTTP ' . $httpCode . ' response_bytes=' . strlen((string) $response));
 
         $decoded = json_decode($response, true);
         $data    = $decoded['data'] ?? null;
         if (!is_array($data)) {
+            Logger::error('[embedding] API JSON missing data[] preview=' . mb_substr((string) $response, 0, 400));
             return array_fill(0, count($texts), null);
         }
 
@@ -100,21 +124,41 @@ class EmbeddingService {
         foreach ($texts as $i => $_) {
             $vec = $data[$i]['embedding'] ?? null;
             $out[$i] = is_array($vec) ? array_map('floatval', $vec) : null;
+            if ($out[$i] === null) {
+                Logger::warn('[embedding] missing vector at batch index=' . $i);
+            }
         }
         return $out;
     }
 
     /** Persist embedding on an existing chunk row. */
     public function embedAndStoreChunk(int $chunkId, string $content): bool {
+        Logger::info('[embedding] embedAndStoreChunk start chunk_id=' . $chunkId . ' content_len=' . strlen($content));
+
         $vec = $this->embed($content);
         if ($vec === null) {
+            Logger::warn('[embedding] embedAndStoreChunk FAILED chunk_id=' . $chunkId . ' (embed returned null)');
             return false;
         }
-        Database::execute(
-            'UPDATE document_chunks SET embedding = ?, embedding_model = ?, embedded_at = NOW() WHERE id = ?',
-            [json_encode($vec), $this->modelName(), $chunkId]
-        );
-        return true;
+
+        try {
+            $affected = Database::execute(
+                'UPDATE document_chunks SET embedding = ?, embedding_model = ?, embedded_at = NOW() WHERE id = ?',
+                [json_encode($vec), $this->modelName(), $chunkId]
+            );
+            Logger::info(
+                '[embedding] UPDATE ok chunk_id=' . $chunkId
+                . ' dims=' . count($vec)
+                . ' rowCount=' . $affected
+            );
+            return true;
+        } catch (Throwable $e) {
+            Logger::error(
+                '[embedding] UPDATE failed chunk_id=' . $chunkId
+                . ' error=' . $e->getMessage()
+            );
+            throw $e;
+        }
     }
 
     /**
