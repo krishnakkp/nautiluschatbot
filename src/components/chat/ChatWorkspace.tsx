@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useAuth } from '@/lib/auth';
 import {
-  api, ChatSession, ChatMessage, MessageSource, FAQ, Category,
+  api, ApiError, ChatSession, ChatMessage, MessageSource, FAQ, Category,
   buildSourcePdfUrl, getSourceFileName, getSourcePageLabel,
 } from '@/lib/api';
 import {
@@ -340,11 +340,31 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
     let cancelled = false;
     let assistantIdForCleanup: string | null = null;
     try {
-      const r = await api.chat.ask(
-        text,
-        activeSession ?? undefined,
-        selectedCats.length > 0 ? selectedCats : undefined
-      );
+      let r;
+      try {
+        r = await api.chat.ask(
+          text,
+          activeSession ?? undefined,
+          selectedCats.length > 0 ? selectedCats : undefined
+        );
+      } catch (err) {
+        if (
+          activeSession &&
+          err instanceof ApiError &&
+          err.status === 404 &&
+          /session not found/i.test(err.message)
+        ) {
+          router.replace('/chat');
+          r = await api.chat.ask(
+            text,
+            undefined,
+            selectedCats.length > 0 ? selectedCats : undefined
+          );
+        } else {
+          throw err;
+        }
+      }
+
       const {
         session_id,
         message_id,
@@ -444,14 +464,17 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
       if (!is_answered) loadFaqs(selectedCats.length === 1 ? selectedCats[0] : undefined);
     } catch (err: unknown) {
       cancelled = true;
-      const msg = err instanceof Error ? err.message : 'Something went wrong';
+      const apiMsg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Something went wrong';
+      const isSessionError = /session not found/i.test(apiMsg);
       setMessages((prev) => [
         ...prev.filter((m) => m.id !== tempId && m.id !== assistantIdForCleanup),
         {
           id: newMessageId('error'),
           session_id: '',
           role: 'assistant',
-          answer: `Error: ${msg}`,
+          answer: isSessionError
+            ? 'This chat session expired. Click “New conversation” and ask again.'
+            : `Error: ${apiMsg}`,
           is_answered: 0,
           created_at: new Date().toISOString(),
         } as ChatMessage,
@@ -838,7 +861,7 @@ function MessageBubble({
               : 'bg-brand-light border-white/10'
           }`}
         >
-          {msg.is_answered === 0 && !isStreaming && (
+          {msg.is_answered === 0 && !isStreaming && !/^error:/i.test(msg.answer || '') && !/session expired/i.test(msg.answer || '') && (
             <div className="flex items-center gap-1.5 text-amber-300 text-xs font-medium mb-2">
               <AlertTriangle className="w-3.5 h-3.5" />
               {/selected categor/i.test(msg.answer || '')

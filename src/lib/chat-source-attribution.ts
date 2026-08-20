@@ -70,7 +70,12 @@ export function getPage(source: SourceLike): number | null {
 /** Max source cards shown in chat — keep ask + refresh consistent. */
 export const MAX_DISPLAY_SOURCES = 2;
 
-/** Cover / TOC / revision pages at the start of shipping manuals. */
+/** Cover, TOC, and revision-sheet pages at the start of shipping manuals. */
+function isEarlyManualPage(page: number | null | undefined): boolean {
+  return page != null && page > 0 && page <= 8;
+}
+
+/** Cover / TOC pages. */
 function isFrontMatterPage(page: number | null | undefined): boolean {
   return page != null && page > 0 && page <= 3;
 }
@@ -91,8 +96,8 @@ export function dedupeSources(sources: SourceLike[]): SourceLike[] {
 
     const existingPage = getPage(existing) ?? 0;
     const nextPage = getPage(src) ?? 0;
-    const existingFront = isFrontMatterPage(existingPage);
-    const nextFront = isFrontMatterPage(nextPage);
+    const existingFront = isEarlyManualPage(existingPage);
+    const nextFront = isEarlyManualPage(nextPage);
 
     if (existingFront && !nextFront && nextPage > 0) {
       byFile.set(fileId, src);
@@ -533,8 +538,8 @@ export async function resolveSessionMessage(
     MAX_DISPLAY_SOURCES
   );
 
-  if (answered && auth && sources.some((src) => isFrontMatterPage(getPage(src)))) {
-    sources = await correctFrontMatterSourcePages(auth, question, cleaned, sources);
+  if (answered && auth && sources.some((src) => isEarlyManualPage(getPage(src)))) {
+    sources = await correctEarlySourcePages(auth, question, cleaned, sources);
   }
 
   if (!answered) {
@@ -552,8 +557,8 @@ export async function resolveSessionMessage(
   };
 }
 
-/** Replace cover/TOC page numbers using indexed chunks (no PDF download). */
-async function correctFrontMatterSourcePages(
+/** Replace cover/TOC/revision page numbers using indexed chunks (no full PDF scan). */
+async function correctEarlySourcePages(
   auth: string,
   question: string,
   answer: string,
@@ -564,7 +569,7 @@ async function correctFrontMatterSourcePages(
   for (const source of sources) {
     const page = getPage(source);
     const fileId = getFileId(source);
-    if (!isFrontMatterPage(page) || fileId <= 0) {
+    if (!isEarlyManualPage(page) || fileId <= 0) {
       corrected.push(source);
       continue;
     }
@@ -573,7 +578,7 @@ async function correctFrontMatterSourcePages(
     const match = located?.find((row) => getFileId(row) === fileId) ?? located?.[0];
     const locatedPage = match ? getPage(match) : null;
 
-    if (locatedPage && locatedPage > 3) {
+    if (locatedPage && locatedPage > 8) {
       corrected.push({
         ...source,
         ...match,
@@ -585,9 +590,9 @@ async function correctFrontMatterSourcePages(
       continue;
     }
 
-    // locate-source can still return TOC — fall back to a PDF content scan.
+    // Revision sheet / TOC pages (1–8): scan this PDF only — not every manual in the library.
     const scanned = await locateAnswerPageInDocument(auth, fileId, answer, question);
-    if (scanned && scanned.physicalPage > 3 && scanned.score >= 0.2) {
+    if (scanned && scanned.physicalPage > 8 && scanned.score >= 0.18) {
       corrected.push({
         ...source,
         page_number: scanned.physicalPage,
@@ -640,6 +645,48 @@ export async function resolveAssistantTurn(
       ? rawSources
       : [];
 
+  const cleanedUpstream = sanitizeChatAnswer(answer);
+  const upstreamIsDump = looksLikeRawDump(answer) || looksLikeRawDump(cleanedUpstream);
+  const apiAnswerOk =
+    Boolean(isAnswered) &&
+    !isNotFoundAnswer(cleanedUpstream) &&
+    !upstreamIsDump &&
+    cleanedUpstream.trim().length >= 40 &&
+    phraseMatchScore(cleanedUpstream, question) >= 0.35;
+
+  // Fast path: PHP already answered. Do not download every PDF (that took 1–2 min).
+  // Only fix early/TOC pages via indexed chunks, then return.
+  if (apiAnswerOk && (inScopeRawSources.length > 0 || (Array.isArray(rawSources) && rawSources.length > 0))) {
+    let sources = dedupeSources(
+      inScopeRawSources.length > 0 ? inScopeRawSources : (rawSources as SourceLike[])
+    );
+    sources = filterSourcesByCategory(sources, scopedCategoryIds, allowedDocIds);
+
+    if (!scopedCategoryIds || sources.length > 0) {
+      if (sources.some((src) => isEarlyManualPage(getPage(src)))) {
+        sources = await correctEarlySourcePages(auth, question, cleanedUpstream, sources);
+      }
+      sources = rankAndCapSources(sources, cleanedUpstream, question, MAX_DISPLAY_SOURCES);
+      sources = sources.length > 0 ? finalizeSourceLinks(auth, sources) : [];
+
+      if (!scopedCategoryIds || sources.length > 0) {
+        return {
+          answer: cleanedUpstream,
+          is_answered: true,
+          sources,
+        };
+      }
+    }
+
+    if (scopedCategoryIds && sources.length === 0) {
+      return {
+        answer: notFoundInSelectedCategoriesMessage(scopedCategoryIds),
+        is_answered: false,
+        sources: [],
+      };
+    }
+  }
+
   const hits = await findTopAnswerHits(auth, question, undefined, scopedCategoryIds);
   const hit = hits[0] ?? null;
   const hasScopedHits = Boolean(hit && hit.score >= MIN_HIT_SCORE);
@@ -660,22 +707,11 @@ export async function resolveAssistantTurn(
     Boolean(hit) &&
     (hitPhrase >= 0.65 || (hit!.score >= 0.85 && hitCoverage >= 0.6));
 
-  // Sanitize upstream answer first (strips manual headers the model may have pasted).
-  const cleanedUpstream = sanitizeChatAnswer(answer);
-  const upstreamIsDump = looksLikeRawDump(answer) || looksLikeRawDump(cleanedUpstream);
-
   const apiTopicWeak =
     Boolean(cleanedUpstream) &&
     !isNotFoundAnswer(cleanedUpstream) &&
     phraseMatchScore(cleanedUpstream, question) < 0.5 &&
     topicCoverage(cleanedUpstream, question) < 0.6;
-
-  const apiAnswerOk =
-    Boolean(isAnswered) &&
-    !isNotFoundAnswer(cleanedUpstream) &&
-    !upstreamIsDump &&
-    cleanedUpstream.trim().length >= 40 &&
-    phraseMatchScore(cleanedUpstream, question) >= 0.35;
 
   const needsBetterAnswer =
     !isAnswered ||
@@ -822,11 +858,10 @@ export async function resolveAssistantTurn(
       return src;
     });
 
-    // Page verify only — never replace with a fresh keyword locate across all PDFs.
+    // Correct early/TOC pages via indexed chunks — do not re-scan every PDF.
     try {
-      const verified = await verifyAndCorrectSourcePages(auth, finalAnswer, question, corrected);
-      if (verified.length > 0) {
-        corrected = verified;
+      if (corrected.some((src) => isEarlyManualPage(getPage(src)))) {
+        corrected = await correctEarlySourcePages(auth, question, finalAnswer, corrected);
       }
     } catch {
       // Keep corrected / upstream sources.
