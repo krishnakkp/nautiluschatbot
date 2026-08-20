@@ -44,4 +44,5 @@ next-env.d.ts
 /nautilusapi/config/secrets.php
 # Local document title/category overrides (dev fallback)
 /data/document-overrides.json
+/data/dismissed-queries.json
 

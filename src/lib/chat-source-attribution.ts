@@ -70,7 +70,12 @@ export function getPage(source: SourceLike): number | null {
 /** Max source cards shown in chat — keep ask + refresh consistent. */
 export const MAX_DISPLAY_SOURCES = 2;
 
-/** One card per document — keep the best page when duplicates exist. */
+/** Cover / TOC / revision pages at the start of shipping manuals. */
+function isFrontMatterPage(page: number | null | undefined): boolean {
+  return page != null && page > 0 && page <= 3;
+}
+
+/** One card per document — keep the content page, never a TOC/cover page. */
 export function dedupeSources(sources: SourceLike[]): SourceLike[] {
   const byFile = new Map<number, SourceLike>();
 
@@ -86,7 +91,10 @@ export function dedupeSources(sources: SourceLike[]): SourceLike[] {
 
     const existingPage = getPage(existing) ?? 0;
     const nextPage = getPage(src) ?? 0;
-    if (existingPage <= 1 && nextPage > 1) {
+    const existingFront = isFrontMatterPage(existingPage);
+    const nextFront = isFrontMatterPage(nextPage);
+
+    if (existingFront && !nextFront && nextPage > 0) {
       byFile.set(fileId, src);
     }
   }
@@ -518,12 +526,16 @@ export async function resolveSessionMessage(
     Boolean(cleaned) &&
     !isNotFoundAnswer(cleaned) &&
     !looksLikeRawDump(cleaned);
-  const sources = rankAndCapSources(
+  let sources = rankAndCapSources(
     Array.isArray(rawSources) ? rawSources : [],
     cleaned,
     question,
     MAX_DISPLAY_SOURCES
   );
+
+  if (answered && auth && sources.some((src) => isFrontMatterPage(getPage(src)))) {
+    sources = await correctFrontMatterSourcePages(auth, question, cleaned, sources);
+  }
 
   if (!answered) {
     return {
@@ -538,6 +550,59 @@ export async function resolveSessionMessage(
     is_answered: true,
     sources: auth && sources.length ? finalizeSourceLinks(auth, sources) : [],
   };
+}
+
+/** Replace cover/TOC page numbers using indexed chunks (no PDF download). */
+async function correctFrontMatterSourcePages(
+  auth: string,
+  question: string,
+  answer: string,
+  sources: SourceLike[]
+): Promise<SourceLike[]> {
+  const corrected: SourceLike[] = [];
+
+  for (const source of sources) {
+    const page = getPage(source);
+    const fileId = getFileId(source);
+    if (!isFrontMatterPage(page) || fileId <= 0) {
+      corrected.push(source);
+      continue;
+    }
+
+    const located = await locateSourcesFromChunks(auth, question, answer, fileId);
+    const match = located?.find((row) => getFileId(row) === fileId) ?? located?.[0];
+    const locatedPage = match ? getPage(match) : null;
+
+    if (locatedPage && locatedPage > 3) {
+      corrected.push({
+        ...source,
+        ...match,
+        page_number: locatedPage,
+        pageNumber: locatedPage,
+        page_label: buildPageLabel(locatedPage),
+        pageLabel: buildPageLabel(locatedPage),
+      });
+      continue;
+    }
+
+    // locate-source can still return TOC — fall back to a PDF content scan.
+    const scanned = await locateAnswerPageInDocument(auth, fileId, answer, question);
+    if (scanned && scanned.physicalPage > 3 && scanned.score >= 0.2) {
+      corrected.push({
+        ...source,
+        page_number: scanned.physicalPage,
+        pageNumber: scanned.physicalPage,
+        page_label: buildPageLabel(scanned.physicalPage),
+        pageLabel: buildPageLabel(scanned.physicalPage),
+        physical_page: scanned.physicalPage,
+      });
+      continue;
+    }
+
+    corrected.push(source);
+  }
+
+  return dedupeSources(corrected);
 }
 
 /**

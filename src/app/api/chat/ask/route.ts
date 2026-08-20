@@ -7,6 +7,7 @@ import {
 } from '@/lib/query-suggestions';
 import { getDocumentOverrides } from '@/lib/document-overrides-store';
 import { documentIdsForCategories } from '@/lib/effective-document-categories';
+import { persistCorrectedMessageSources } from '@/lib/persist-message-sources';
 
 export const dynamic = 'force-dynamic';
 
@@ -204,6 +205,21 @@ export async function POST(req: NextRequest) {
     data.did_you_mean = null;
     data.looking_for = [];
     data.suggestions = [];
+  }
+
+  // Save the corrected PDF page back to Hostinger so refresh opens the same page.
+  const messageId = Number(data.message_id ?? 0);
+  const finalSources = Array.isArray(data.sources) ? data.sources : [];
+  if (messageId > 0 && data.is_answered && finalSources.length > 0) {
+    try {
+      await persistCorrectedMessageSources(
+        messageId,
+        auth,
+        finalSources as Record<string, unknown>[]
+      );
+    } catch (err) {
+      console.error('[chat/ask] persistCorrectedMessageSources failed', err);
+    }
   }
 
   payload.data = data;

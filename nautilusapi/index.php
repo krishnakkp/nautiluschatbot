@@ -101,6 +101,7 @@ $router->get ('/auth/me',              [AuthController::class, 'me']);
 // ── CHAT ──────────────────────────────────────────────────────────
 $router->post  ('/chat/ask',                  [ChatController::class, 'ask']);
 $router->get   ('/chat/locate-source',        [ChatController::class, 'locateSource']);
+$router->post  ('/chat/messages/:id/sources', [ChatController::class, 'updateMessageSources']);
 $router->get   ('/chat/sessions',             [ChatController::class, 'sessions']);
 $router->get   ('/chat/sessions/:id',         [ChatController::class, 'session']);
 $router->delete('/chat/sessions/:id',         [ChatController::class, 'deleteSession']);
@@ -138,6 +139,7 @@ $router->put   ('/admin/whitelist/:id/toggle',[AdminController::class, 'whitelis
 
 $router->get   ('/admin/queries',             [AdminController::class, 'queriesIndex']);
 $router->post  ('/admin/queries/:id/answer',  [AdminController::class, 'queriesAnswer']);
+$router->post  ('/admin/queries/:id/dismiss', [AdminController::class, 'queriesDismiss']);
 $router->delete('/admin/queries/:id',         [AdminController::class, 'queriesDelete']);
 $router->post  ('/admin/queries/:id/delete',  [AdminController::class, 'queriesDelete']);
 $router->get   ('/admin/questions',           [AdminController::class, 'allQuestions']);

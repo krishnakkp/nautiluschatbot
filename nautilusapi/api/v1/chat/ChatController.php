@@ -143,6 +143,16 @@ class ChatController {
                 $retrieval['for_llm'] ?? [],
                 $retrieval['for_fallback'] ?? []
             );
+            $cachedSources = SourceAttributor::preferContentPages(
+                $cachedSources,
+                $retrieval['for_llm'] ?? [],
+                $retrieval['for_fallback'] ?? []
+            );
+            $cachedSources = $this->reattributeFrontMatterSources(
+                $cachedSources,
+                (string) ($faq['canonical_answer'] ?? ''),
+                $question
+            );
             $rawCached = $cachedSources;
             $cachedSources = $this->enrichSources($cachedSources);
             if (empty($cachedSources) && !empty($rawCached)) {
@@ -153,18 +163,7 @@ class ChatController {
                 $sessionId, $user['id'], $question,
                 $faq['canonical_answer'], $categoryId, 1, 0.99
             );
-            foreach ($cachedSources as $src) {
-                $page = $src['page_number'] ?? $src['pageNumber'] ?? null;
-                Database::insert(
-                    'INSERT INTO message_sources (message_id, document_id, page_number, relevance_rank) VALUES (?,?,?,?)',
-                    [
-                        $msgId,
-                        $src['fileId'] ?? $src['document_id'],
-                        $page !== null ? (int) $page : 0,
-                        $src['relevance_rank'] ?? 1,
-                    ]
-                );
-            }
+            $this->replaceMessageSources((int) $msgId, $rawCached);
             $this->upsertFaq($hash, $question, $faq['canonical_answer'], $categoryId);
 
             Logger::info('[chat-response] FAQ cache sources.length=' . count($cachedSources));
@@ -303,6 +302,16 @@ class ChatController {
                 $chunks,
                 $allChunks
             );
+            $result['sources'] = SourceAttributor::preferContentPages(
+                $result['sources'],
+                $chunks,
+                $allChunks
+            );
+            $result['sources'] = $this->reattributeFrontMatterSources(
+                $result['sources'],
+                (string) ($result['answer'] ?? ''),
+                $question
+            );
             // Persist the same capped set the UI will show (ask vs refresh stay aligned).
             if (count($result['sources']) > 2) {
                 $result['sources'] = array_slice(array_values($result['sources']), 0, 2);
@@ -318,22 +327,7 @@ class ChatController {
             $result['confidence']
         );
 
-        foreach ($result['sources'] as $src) {
-            $page = $src['page_number'] ?? $src['pageNumber'] ?? null;
-            $docId = (int) ($src['document_id'] ?? $src['fileId'] ?? 0);
-            if ($docId <= 0) {
-                continue;
-            }
-            Database::insert(
-                'INSERT INTO message_sources (message_id, document_id, page_number, relevance_rank) VALUES (?,?,?,?)',
-                [
-                    $msgId,
-                    $docId,
-                    $page !== null ? (int) $page : 0,
-                    $src['relevance_rank'] ?? 0,
-                ]
-            );
-        }
+        $this->replaceMessageSources((int) $msgId, $result['sources']);
 
         $queryId = null;
         if (!$result['answered']) {
@@ -384,6 +378,156 @@ class ChatController {
             'query_id'    => $queryId ? (int) $queryId : null,
             'from_cache'  => false,
         ]);
+    }
+
+    /**
+     * Overwrite persisted PDF page citations after the frontend corrects TOC pages.
+     * Keeps refresh aligned with the page shown on first ask.
+     */
+    public function updateMessageSources(array $params = []): void {
+        $user = AuthMiddleware::require();
+        $id   = (int) ($params['id'] ?? Request::get('id') ?? 0);
+
+        if ($id <= 0) {
+            Response::error('Message id is required', 400);
+            return;
+        }
+
+        $msg = Database::queryOne(
+            'SELECT m.id
+             FROM chat_messages m
+             JOIN chat_sessions s ON s.id = m.session_id
+             WHERE m.id = ? AND s.user_id = ? AND m.role = ?',
+            [$id, $user['id'], 'assistant']
+        );
+        if (!$msg) {
+            Response::error('Message not found', 404);
+            return;
+        }
+
+        $sources = Request::post('sources');
+        if (!is_array($sources)) {
+            Response::error('sources must be an array', 422);
+            return;
+        }
+
+        $normalized = [];
+        foreach ($sources as $rank => $src) {
+            if (!is_array($src)) {
+                continue;
+            }
+            $docId = (int) ($src['document_id'] ?? $src['fileId'] ?? 0);
+            $page  = (int) ($src['page_number'] ?? $src['pageNumber'] ?? 0);
+            if ($docId <= 0) {
+                continue;
+            }
+            // Never persist cover/TOC pages — those break refresh deep-links.
+            if ($page > 0 && $page <= 3) {
+                continue;
+            }
+            $normalized[] = [
+                'document_id'    => $docId,
+                'fileId'         => $docId,
+                'page_number'    => $page > 0 ? $page : null,
+                'pageNumber'     => $page > 0 ? $page : null,
+                'relevance_rank' => (int) ($src['relevance_rank'] ?? $src['relevanceRank'] ?? ($rank + 1)),
+            ];
+        }
+
+        if (empty($normalized)) {
+            Response::error('No valid content-page sources to save', 422);
+            return;
+        }
+
+        $this->replaceMessageSources($id, $normalized);
+        Response::success(['sources' => $this->enrichSources($normalized)], 'Sources updated');
+    }
+
+    /**
+     * When attribution still points at pages 1–3, re-score later pages from the same PDF.
+     *
+     * @param  array<int, array<string, mixed>> $sources
+     * @return array<int, array<string, mixed>>
+     */
+    private function reattributeFrontMatterSources(array $sources, string $answer, string $question): array {
+        if (empty($sources) || trim($answer) === '') {
+            return $sources;
+        }
+
+        $out = [];
+        foreach ($sources as $src) {
+            $page  = (int) ($src['page_number'] ?? $src['pageNumber'] ?? 0);
+            $docId = (int) ($src['document_id'] ?? $src['fileId'] ?? 0);
+            if ($docId <= 0 || $page <= 0 || $page > 3) {
+                $out[] = $src;
+                continue;
+            }
+
+            $rows = Database::query(
+                'SELECT dc.id, dc.document_id, dc.page_number, dc.chunk_index, dc.content,
+                        d.title, d.mime_type, d.category_id, c.name AS category_name
+                 FROM document_chunks dc
+                 JOIN documents d ON d.id = dc.document_id
+                 LEFT JOIN categories c ON c.id = d.category_id
+                 WHERE dc.document_id = ? AND dc.page_number > 3
+                 ORDER BY dc.page_number ASC, dc.chunk_index ASC
+                 LIMIT 120',
+                [$docId]
+            );
+
+            $rows = array_values(array_filter(
+                $rows,
+                fn($row) => !DocumentParser::isTableOfContentsChunk($row['content'] ?? '')
+            ));
+
+            if (empty($rows)) {
+                $out[] = $src;
+                continue;
+            }
+
+            $attributed = SourceAttributor::attribute($answer, $question, $rows);
+            if (!empty($attributed)) {
+                $pick = $attributed[0];
+                $pickPage = (int) ($pick['page_number'] ?? $pick['pageNumber'] ?? 0);
+                if ($pickPage > 3) {
+                    Logger::info('[chat-response] reattributed front-matter page=' . $page . ' → ' . $pickPage);
+                    $out[] = $pick;
+                    continue;
+                }
+            }
+
+            $out[] = $src;
+        }
+
+        return $out;
+    }
+
+    /**
+     * @param  array<int, array<string, mixed>> $sources
+     */
+    private function replaceMessageSources(int $messageId, array $sources): void {
+        Database::execute('DELETE FROM message_sources WHERE message_id = ?', [$messageId]);
+
+        foreach ($sources as $src) {
+            $page  = $src['page_number'] ?? $src['pageNumber'] ?? null;
+            $docId = (int) ($src['document_id'] ?? $src['fileId'] ?? 0);
+            if ($docId <= 0) {
+                continue;
+            }
+            $pageNum = $page !== null ? (int) $page : 0;
+            if ($pageNum > 0 && $pageNum <= 3) {
+                continue;
+            }
+            Database::insert(
+                'INSERT INTO message_sources (message_id, document_id, page_number, relevance_rank) VALUES (?,?,?,?)',
+                [
+                    $messageId,
+                    $docId,
+                    $pageNum,
+                    $src['relevance_rank'] ?? 0,
+                ]
+            );
+        }
     }
 
     /**

@@ -47,6 +47,7 @@ class SourceAttributor {
             $sources = self::consolidateByDocument(
                 self::chunksToRawSources($contributing, $scored)
             );
+            $sources = self::preferContentPages($sources, $chunks);
         }
 
         // Fallback: overlap could not distinguish chunks (LLM paraphrase) — use the
@@ -56,6 +57,8 @@ class SourceAttributor {
             $method  = 'retrieval_fallback';
             Logger::info('[source-attribution] Overlap produced no sources — using retrieval fallback');
         }
+
+        $sources = self::preferContentPages($sources, $chunks);
 
         Logger::info('[source-attribution] final_sources=' . count($sources)
             . ' method=' . $method
@@ -75,11 +78,24 @@ class SourceAttributor {
      */
     private static function scoreChunksAgainstAnswer(string $answer, string $question, array $chunks): array {
         $scored = [];
+        $hasContentPages = false;
+        foreach ($chunks as $chunk) {
+            $page = (int) ($chunk['page_number'] ?? 0);
+            if ($page > 3 && !DocumentParser::isTableOfContentsChunk($chunk['content'] ?? '')) {
+                $hasContentPages = true;
+                break;
+            }
+        }
 
         foreach ($chunks as $i => $chunk) {
             $content = $chunk['content'] ?? '';
+            $page    = (int) ($chunk['page_number'] ?? 0);
 
             if (DocumentParser::isTableOfContentsChunk($content)) {
+                continue;
+            }
+            // Cover/TOC pages (usually 1–3) keyword-match but are not the answer body.
+            if ($hasContentPages && $page > 0 && $page <= 3) {
                 continue;
             }
             if (mb_strlen(trim($content)) < 30) {
@@ -319,6 +335,10 @@ class SourceAttributor {
         foreach ($byDoc as $group) {
             $pages = array_keys($group['pages']);
             sort($pages, SORT_NUMERIC);
+            $contentPages = array_values(array_filter($pages, fn($p) => (int) $p > 3));
+            if (!empty($contentPages)) {
+                $pages = $contentPages;
+            }
             $meta = $group['meta'];
 
             if (empty($pages)) {
@@ -451,6 +471,44 @@ class SourceAttributor {
     }
 
     /**
+     * Drop cover/TOC pages (1–3) when a later content page exists.
+     * Used before persist so refresh loads the same PDF page as ask-time.
+     *
+     * @param  array<int, array<string, mixed>> $sources
+     * @param  array<int, array<string, mixed>> ...$chunkLists
+     * @return array<int, array<string, mixed>>
+     */
+    public static function preferContentPages(array $sources, array ...$chunkLists): array {
+        $content = [];
+        foreach ($sources as $src) {
+            $page = (int) ($src['page_number'] ?? $src['pageNumber'] ?? 0);
+            if ($page <= 0 || $page > 3) {
+                $content[] = $src;
+            }
+        }
+        if (!empty($content)) {
+            return array_values($content);
+        }
+
+        foreach ($chunkLists as $list) {
+            if (empty($list)) {
+                continue;
+            }
+            foreach ($list as $chunk) {
+                if (DocumentParser::isTableOfContentsChunk($chunk['content'] ?? '')) {
+                    continue;
+                }
+                $page = (int) ($chunk['page_number'] ?? 0);
+                if ($page > 3) {
+                    return self::consolidateByDocument([self::chunkToSource($chunk)]);
+                }
+            }
+        }
+
+        return $sources;
+    }
+
+    /**
      * Guarantee at least one source whenever retrieved chunks exist.
      * Tries attribution result first, then fallback lists in order.
      *
@@ -460,7 +518,7 @@ class SourceAttributor {
      */
     public static function ensureNonEmptySources(array $sources, array ...$chunkLists): array {
         if (!empty($sources)) {
-            return $sources;
+            return self::preferContentPages($sources, ...$chunkLists);
         }
 
         foreach ($chunkLists as $list) {
@@ -496,12 +554,20 @@ class SourceAttributor {
      * @return array<string, mixed>|null
      */
     public static function firstNonTocChunk(array $chunks): ?array {
+        $fallback = null;
         foreach ($chunks as $chunk) {
-            if (!DocumentParser::isTableOfContentsChunk($chunk['content'] ?? '')) {
+            if (DocumentParser::isTableOfContentsChunk($chunk['content'] ?? '')) {
+                continue;
+            }
+            $page = (int) ($chunk['page_number'] ?? 0);
+            if ($page > 3) {
                 return $chunk;
             }
+            if ($fallback === null) {
+                $fallback = $chunk;
+            }
         }
-        return null;
+        return $fallback;
     }
 
     /** @param int[] $pages */

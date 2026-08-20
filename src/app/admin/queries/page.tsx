@@ -1,7 +1,7 @@
 'use client';
 import { useState, useEffect } from 'react';
 import { api, UnansweredQuery } from '@/lib/api';
-import { Send, CheckCircle, MessageSquare, Trash2 } from 'lucide-react';
+import { Send, CheckCircle, MessageSquare, Trash2, XCircle } from 'lucide-react';
 
 export default function AdminQueries() {
   const [queries, setQueries] = useState<UnansweredQuery[]>([]);
@@ -10,6 +10,7 @@ export default function AdminQueries() {
   const [status, setStatus] = useState('open');
   const [answers, setAnswers] = useState<Record<number, string>>({});
   const [saving, setSaving] = useState<Record<number, boolean>>({});
+  const [dismissing, setDismissing] = useState<Record<number, boolean>>({});
   const [deleting, setDeleting] = useState<Record<number, boolean>>({});
 
   useEffect(() => {
@@ -31,6 +32,19 @@ export default function AdminQueries() {
       load();
     } finally {
       setSaving(p => ({ ...p, [id]: false }));
+    }
+  }
+
+  async function handleDismiss(id: number) {
+    setDismissing(p => ({ ...p, [id]: true }));
+    try {
+      await api.admin.queries.dismiss(id, queries.find(q => q.id === id));
+      setQueries(prev => prev.filter(q => q.id !== id));
+      setTotal(t => t - 1);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to dismiss query');
+    } finally {
+      setDismissing(p => ({ ...p, [id]: false }));
     }
   }
 
@@ -76,20 +90,10 @@ export default function AdminQueries() {
                 <span>·</span>
                 <span>{new Date(q.created_at).toLocaleDateString()}</span>
               </div>
-              <div className="flex items-center gap-2">
-                <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${
-                  q.status === 'open' ? 'bg-amber-500/20 text-amber-300' :
-                  q.status === 'answered' ? 'bg-green-500/20 text-green-300' : 'bg-white/10 text-white/50'
-                }`}>{q.status}</span>
-                <button
-                  onClick={() => handleDelete(q.id)}
-                  disabled={deleting[q.id]}
-                  title="Delete query"
-                  className="p-1.5 rounded-lg text-white/40 hover:text-red-400 hover:bg-red-500/10 transition-colors disabled:opacity-50"
-                >
-                  {/* <Trash2 className="w-3.5 h-3.5" /> */}
-                </button>
-              </div>
+              <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${
+                q.status === 'open' ? 'bg-amber-500/20 text-amber-300' :
+                q.status === 'answered' ? 'bg-green-500/20 text-green-300' : 'bg-white/10 text-white/50'
+              }`}>{q.status}</span>
             </div>
 
             <div className="bg-white/5 rounded-lg p-3 mb-4">
@@ -124,6 +128,27 @@ export default function AdminQueries() {
                 >
                   <Send className="w-3.5 h-3.5" />
                   {saving[q.id] ? 'Saving…' : 'Answer'}
+                </button>
+                <button
+                  onClick={() => handleDismiss(q.id)}
+                  disabled={dismissing[q.id]}
+                  className="btn-secondary flex items-center gap-1 text-sm self-end"
+                >
+                  <XCircle className="w-3.5 h-3.5" />
+                  {dismissing[q.id] ? 'Dismissing…' : 'Dismiss'}
+                </button>
+              </div>
+            )}
+
+            {q.status === 'dismissed' && (
+              <div className="flex justify-end">
+                <button
+                  onClick={() => handleDelete(q.id)}
+                  disabled={deleting[q.id]}
+                  className="btn-danger flex items-center gap-1 text-sm"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {deleting[q.id] ? 'Deleting…' : 'Delete'}
                 </button>
               </div>
             )}

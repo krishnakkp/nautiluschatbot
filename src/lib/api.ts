@@ -154,6 +154,79 @@ async function requestLocalDocumentReparse(id: number, formData?: FormData): Pro
   return data;
 }
 
+async function requestLocalQueryDismiss(id: number, query?: UnansweredQuery) {
+  const token = getToken();
+  const headers: HeadersInit = { 'Content-Type': 'application/json' };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  const res = await fetch(`/api/admin/queries/${id}/dismiss`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(query ?? { id }),
+  });
+
+  const raw = await res.text();
+  let payload: Record<string, unknown> = {};
+  if (raw.trim()) {
+    try {
+      payload = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      throw new ApiError(
+        `Dismiss failed (invalid server response${res.status ? `, HTTP ${res.status}` : ''}).`,
+        res.status || 500
+      );
+    }
+  }
+
+  if (!res.ok) {
+    throw new ApiError(
+      typeof payload.message === 'string' ? payload.message : 'Failed to dismiss query',
+      res.status
+    );
+  }
+
+  return payload;
+}
+
+async function requestLocalQueriesList(status: string, page: number) {
+  const token = getToken();
+  const headers: HeadersInit = {};
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  const res = await fetch(`/api/admin/queries?status=${encodeURIComponent(status)}&page=${page}`, {
+    headers,
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new ApiError(
+      typeof data.message === 'string' ? data.message : 'Failed to load queries',
+      res.status
+    );
+  }
+  return data as PaginatedResponse<UnansweredQuery>;
+}
+
+async function requestLocalQueryDelete(id: number) {
+  const token = getToken();
+  const headers: HeadersInit = {};
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+
+  const res = await fetch(`/api/admin/queries/${id}`, {
+    method: 'DELETE',
+    headers,
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new ApiError(
+      typeof data.message === 'string' ? data.message : 'Failed to delete query',
+      res.status
+    );
+  }
+  return data;
+}
+
 async function requestLocalDocumentUpdate<T>(
   id: number,
   data: {
@@ -329,17 +402,11 @@ export const api = {
 
     queries: {
       list: (status = 'open', page = 1) =>
-        request<PaginatedResponse<UnansweredQuery>>('GET', `/admin/queries?status=${status}&page=${page}`),
+        requestLocalQueriesList(status, page),
       answer: (id: number, answer: string) =>
         request('POST', `/admin/queries/${id}/answer`, { answer }),
-      delete: async (id: number) => {
-        try {
-          return await request('DELETE', `/admin/queries/${id}`);
-        } catch {
-          // Fallback for servers that don't support DELETE routing
-          return request('POST', `/admin/queries/${id}/delete`);
-        }
-      },
+      dismiss: (id: number, query?: UnansweredQuery) => requestLocalQueryDismiss(id, query),
+      delete: (id: number) => requestLocalQueryDelete(id),
     },
 
     questions: (params?: Record<string, string | number>) => {

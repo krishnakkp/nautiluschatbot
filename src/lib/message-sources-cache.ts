@@ -64,6 +64,39 @@ function isNotFoundAnswer(answer?: string): boolean {
   );
 }
 
+function sourceFileId(source: MessageSource): number {
+  return Number(source.document_id ?? source.fileId ?? 0);
+}
+
+function sourcePage(source: MessageSource): number {
+  const n = Number(source.pageNumber ?? source.page_number ?? 0);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function isFrontMatterPage(page: number): boolean {
+  return page > 0 && page <= 3;
+}
+
+/** Keep ask-time content pages when refresh comes back with TOC page 1–3. */
+function preferContentPages(server: MessageSource[], cached: MessageSource[]): MessageSource[] {
+  const cachedByFile = new Map<number, MessageSource>();
+  for (const src of cached) {
+    const id = sourceFileId(src);
+    if (id > 0) cachedByFile.set(id, src);
+  }
+
+  return server.map((src) => {
+    const cachedSrc = cachedByFile.get(sourceFileId(src));
+    if (!cachedSrc) return src;
+    const serverPage = sourcePage(src);
+    const cachedPage = sourcePage(cachedSrc);
+    if (isFrontMatterPage(serverPage) && cachedPage > 3) {
+      return cachedSrc;
+    }
+    return src;
+  });
+}
+
 export function applyCachedTurnToMessages<
   T extends {
     id: string;
@@ -78,13 +111,17 @@ export function applyCachedTurnToMessages<
 
     const answered = msg.is_answered === 1 || msg.is_answered === true;
     const hasServerSources = Array.isArray(msg.sources) && msg.sources.length > 0;
+    const cached = getCachedAssistantTurn(msg.id);
 
-    // Server/BFF already resolved sources — do not override with stale local cache.
+    // Server/BFF already resolved sources — keep them, unless they point at a
+    // cover/TOC page and the ask-time cache has the real content page.
     if (answered && hasServerSources && !isNotFoundAnswer(msg.answer)) {
+      if (cached?.sources?.length) {
+        return { ...msg, sources: preferContentPages(msg.sources, cached.sources) };
+      }
       return msg;
     }
 
-    const cached = getCachedAssistantTurn(msg.id);
     if (!cached) {
       if (!answered) return { ...msg, sources: [] };
       return msg;

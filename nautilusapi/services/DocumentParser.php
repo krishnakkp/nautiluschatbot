@@ -266,6 +266,11 @@ class DocumentParser {
             return true;
         }
 
+        $head = mb_substr($text, 0, 600);
+        if (preg_match('/^\s*contents\s*$/umi', $head) || preg_match('/\n\s*contents\s*\n/ui', $head)) {
+            return true;
+        }
+
         // "Contents" heading plus dotted leaders is a strong TOC signal.
         if (preg_match('/\bcontents\b/ui', $text) && preg_match('/\.{4,}/', $text)) {
             return true;

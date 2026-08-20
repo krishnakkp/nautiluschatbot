@@ -224,6 +224,21 @@ class AdminController {
         Response::success(null, 'Query answered');
     }
 
+    public function queriesDismiss(array $params): void {
+        AuthMiddleware::requireAdmin();
+        $id = (int) ($params['id'] ?? 0);
+
+        $query = Database::queryOne('SELECT id, status FROM unanswered_queries WHERE id = ?', [$id]);
+        if (!$query) { Response::error('Query not found', 404); return; }
+
+        Database::execute(
+            "UPDATE unanswered_queries SET status='dismissed', updated_at=NOW() WHERE id=?",
+            [$id]
+        );
+
+        Response::success(null, 'Query dismissed');
+    }
+
     public function queriesDelete(array $params = []): void {
         $admin = AuthMiddleware::requireAdmin();
         unset($admin);
