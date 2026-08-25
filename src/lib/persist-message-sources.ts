@@ -3,18 +3,21 @@ import { API_BACKEND_URL } from '@/lib/api-config';
 type SourceRow = Record<string, unknown>;
 
 /**
- * Persist the corrected PDF pages shown in chat so refresh loads the same #page=.
+ * Persist the BFF-resolved answer + PDF pages so refresh shows the same reply.
  */
-export async function persistCorrectedMessageSources(
+export async function persistCorrectedAssistantMessage(
   messageId: number,
   auth: string,
-  sources: SourceRow[]
-): Promise<boolean> {
-  if (!messageId || !auth || !Array.isArray(sources) || sources.length === 0) {
-    return false;
+  options: {
+    answer?: string;
+    is_answered?: boolean;
+    sources: SourceRow[];
   }
+): Promise<boolean> {
+  if (!messageId || !auth) return false;
 
-  const payload = {
+  const sources = Array.isArray(options.sources) ? options.sources : [];
+  const payload: Record<string, unknown> = {
     sources: sources.map((src, index) => ({
       document_id: Number(src.document_id ?? src.fileId ?? 0),
       fileId: Number(src.fileId ?? src.document_id ?? 0),
@@ -23,6 +26,14 @@ export async function persistCorrectedMessageSources(
       relevance_rank: Number(src.relevance_rank ?? src.relevanceRank ?? index + 1),
     })),
   };
+
+  if (typeof options.answer === 'string' && options.answer.trim()) {
+    payload.answer = options.answer.trim();
+  }
+  if (typeof options.is_answered === 'boolean') {
+    payload.is_answered = options.is_answered;
+    payload.answered = options.is_answered;
+  }
 
   const headers: HeadersInit = {
     'Content-Type': 'application/json',
@@ -51,4 +62,13 @@ export async function persistCorrectedMessageSources(
   }
 
   return false;
+}
+
+/** @deprecated Prefer persistCorrectedAssistantMessage (also saves answer text). */
+export async function persistCorrectedMessageSources(
+  messageId: number,
+  auth: string,
+  sources: SourceRow[]
+): Promise<boolean> {
+  return persistCorrectedAssistantMessage(messageId, auth, { sources });
 }

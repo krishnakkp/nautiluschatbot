@@ -34,6 +34,384 @@ function isHeadingStyleQuestion(question: string): boolean {
   return true;
 }
 
+/** "What is X / define / explain …" — needs a real explanation, not a keyword mention. */
+function isDefinitionStyleQuestion(question: string): boolean {
+  return /^\s*(what\s+(is|are)|define|explain|describe|tell\s+me\s+(what|about)|meaning\s+of)\b/i.test(
+    question.trim()
+  );
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Single words that appear everywhere in manuals. Matching only these must NOT
+ * count as answering "what is hot work…" / "what is enclosed space…".
+ */
+const WEAK_SINGLE_TOPIC_WORDS = new Set([
+  'work',
+  'hot',
+  'entry',
+  'space',
+  'spaces',
+  'permit',
+  'permits',
+  'procedure',
+  'procedures',
+  'certificate',
+  'certificates',
+  'system',
+  'process',
+  'policy',
+  'requirement',
+  'requirements',
+  'safety',
+  'manual',
+  'section',
+  'operation',
+  'operations',
+  'general',
+  'cargo',
+  'tank',
+  'tanks',
+]);
+
+/** Best multi-word topic from the question (e.g. "hot work", "enclosed space"). */
+function primaryMultiWordTopic(question: string): string {
+  if (/\bhot\s+work\b/i.test(question)) return 'hot work';
+  if (/\benclosed\s+space\b/i.test(question)) return 'enclosed space';
+  if (/\bpermit\s+to\s+work\b/i.test(question)) return 'permit to work';
+  if (/\bsingle\s+buoy\b/i.test(question)) return 'single buoy';
+  if (/\bconventional\s+buoy\b/i.test(question)) return 'conventional buoy';
+
+  const phrases = extractTopicPhrases(question)
+    .filter((p) => {
+      const parts = p.split(/\s+/);
+      if (parts.length < 2) return false;
+      if (/^(what|how|when|where|why|tell|about|define|explain)\b/.test(p)) return false;
+      return true;
+    })
+    .sort((a, b) => b.length - a.length);
+  return phrases[0] || '';
+}
+
+/** True when text contains the asked multi-word topic (or known aliases). */
+function textHasPrimaryTopic(text: string, question: string): boolean {
+  const primary = primaryMultiWordTopic(question);
+  if (!primary) return true;
+  const lower = text.toLowerCase();
+
+  // Hot work: require the words "hot work" (not generic "permit to work").
+  if (primary === 'hot work') {
+    return /\bhot\s+works?\b/i.test(lower);
+  }
+  // Enclosed space: require "enclosed space" (not only "entry" / "permit").
+  if (primary === 'enclosed space') {
+    return /\benclosed\s+spaces?\b/i.test(lower);
+  }
+
+  const parts = primary.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    const re = new RegExp(
+      `\\b${parts.map((p) => escapeRegExp(p)).join('\\s+')}s?\\b`,
+      'i'
+    );
+    if (re.test(lower)) return true;
+  }
+  return phraseMatchScore(text, question) >= 0.7 && !onlyWeakSingleTopicHit(text, question);
+}
+
+/** Phrase score came only from weak singles like "work" / "entry". */
+function onlyWeakSingleTopicHit(text: string, question: string): boolean {
+  const lower = text.toLowerCase();
+  const phrases = extractTopicPhrases(question);
+  let hasStrong = false;
+  for (const phrase of phrases) {
+    const parts = phrase.split(/\s+/);
+    if (parts.length === 1) {
+      if (WEAK_SINGLE_TOPIC_WORDS.has(parts[0])) continue;
+      if (new RegExp(`\\b${escapeRegExp(parts[0])}s?\\b`, 'i').test(lower)) hasStrong = true;
+      continue;
+    }
+    if (lower.includes(phrase)) hasStrong = true;
+    else if (parts.every((p) => textHasNormalizedToken(lower, p))) {
+      const idxs = parts.map((p) => {
+        const m = lower.match(new RegExp(`\\b${escapeRegExp(p)}s?\\b`, 'i'));
+        return m?.index ?? -1;
+      });
+      if (idxs.every((i) => i >= 0) && Math.max(...idxs) - Math.min(...idxs) <= 40) {
+        hasStrong = true;
+      }
+    }
+  }
+  return !hasStrong;
+}
+
+/**
+ * True when the topic only appears as a name-drop (list / e.g. / training course)
+ * rather than being explained.
+ */
+function looksLikeKeywordMentionOnly(text: string, question: string): boolean {
+  const cleaned = String(text || '').trim();
+  if (!cleaned) return false;
+
+  const phrases = extractTopicPhrases(question).sort((a, b) => b.length - a.length);
+  const primary = phrases[0] || topicTokens(question).slice(0, 3).join(' ');
+  if (!primary) return false;
+
+  const lower = cleaned.toLowerCase();
+  const phraseHit = phraseMatchScore(cleaned, question);
+  if (phraseHit < 0.55 && !lower.includes(primary)) return false;
+
+  const primaryRe = escapeRegExp(primary);
+
+  // "(e.g. enclosed space entry, hot work, …)" style lists
+  const egParen = new RegExp(`\\(\\s*e\\.?g\\.?[^)]*${primaryRe}[^)]*\\)`, 'i');
+  const egInline = new RegExp(
+    `(?:e\\.?g\\.?|such as|including|for example)[^.]{0,100}${primaryRe}`,
+    'i'
+  );
+  if (egParen.test(cleaned) || egInline.test(cleaned)) {
+    const stripped = cleaned.replace(egParen, ' ').replace(egInline, ' ');
+    if (phraseMatchScore(stripped, question) < 0.5) return true;
+  }
+
+  // Checklist/permit bullet that only name-drops the topic among others
+  if (
+    /checklists?\/permits?/i.test(cleaned) &&
+    cleaned.length < 650 &&
+    !/\b(means|defined as|procedure for|entry into|before entering|hot work is|enclosed space is|permit to work system|purpose)\b/i.test(
+      lower
+    )
+  ) {
+    return true;
+  }
+
+  if (!isDefinitionStyleQuestion(question)) return false;
+
+  // Training/course requirement without explaining what the topic is
+  const trainingCue = /\b(course|training|trained|attend(ed)?|certificate|competence)\b/i.test(
+    lower
+  );
+  const explains =
+    /\b(means|defined as|refers to|is the|procedure|permit to work|hazards?|atmosphere|rescue|risk assessment|precautions?|shall ensure|must ensure|maintenance|equipment|shall|must|pms|contingency|failure|drift|checklist|risks?|mooring)\b/i.test(
+      lower
+    ) || scoreSectionHeadingMatch(cleaned, question) >= 0.65;
+  if (trainingCue && !explains) return true;
+
+  // Very short snippet whose only link to the question is the phrase once
+  const occurrences = lower.split(primary).length - 1;
+  if (occurrences <= 1 && cleaned.length < 220 && !explains) return true;
+
+  return false;
+}
+
+/**
+ * "What is X?" answers that only talk about maintaining equipment / PMS /
+ * component lists — related keywords, but not an explanation of the topic.
+ */
+export function looksLikeMaintenanceSideAnswer(text: string, question: string): boolean {
+  if (!isDefinitionStyleQuestion(question)) return false;
+  const cleaned = String(text || '').trim();
+  if (!cleaned) return false;
+  const lower = cleaned.toLowerCase();
+
+  const explainsTopic =
+    scoreSectionHeadingMatch(cleaned, question) >= 0.65 ||
+    /\b(means|defined as|refers to|is the process|is a procedure|is an operation|is a system|guidelines?\s+on|single buoy|conventional buoy)\b/i.test(
+      lower
+    );
+
+  if (explainsTopic) return false;
+
+  const maintenanceFocus =
+    /\b(maintenance|pms|planned maintenance|recorded in the pms|must be maintained|kept in good condition|surfaces kept smooth|free of rust)\b/i.test(
+      lower
+    );
+  const componentListOnly =
+    /\b(fairlead|chock|capstan|windlass|winch)\b/i.test(lower) &&
+    !/\b(alongside|berth|buoy|messenger|chafe|pick-?up rope|risk assessment|toolbox|guidelines?)\b/i.test(
+      lower
+    );
+  const limitedHedge =
+    /\bi can only provide limited information\b/i.test(lower) ||
+    /\bbased on the available document excerpts\b/i.test(lower);
+
+  return maintenanceFocus || componentListOnly || limitedHedge;
+}
+
+/** True when a definition-style question got a weak / off-target answer. */
+export function isWeakDefinitionAnswer(answer: string, question: string): boolean {
+  if (!isDefinitionStyleQuestion(question)) return false;
+  const cleaned = sanitizeChatAnswer(answer);
+  if (!cleaned || isNotFoundAnswer(cleaned)) return true;
+  return !isAcceptableExtract(cleaned, question);
+}
+
+/**
+ * Long dumps that only casually mention the topic (e.g. berth-safety pages that
+ * say "mooring facilities" once while discussing fire/collision/visitors).
+ */
+function looksLikeIncidentalTopicDump(text: string, question: string): boolean {
+  if (!isDefinitionStyleQuestion(question)) return false;
+  const cleaned = String(text || '').trim();
+  if (cleaned.length < 120) return false;
+  if (scoreSectionHeadingMatch(cleaned, question) >= 0.65) return false;
+
+  // Prefer multi-word topics ("hot work", "enclosed space") over generic fillers
+  // like "procedure" / "permit" which appear everywhere and false-trigger this check.
+  const generic = new Set([
+    'procedure',
+    'procedures',
+    'permit',
+    'permits',
+    'system',
+    'process',
+    'policy',
+    'requirement',
+    'requirements',
+    'work',
+    'safety',
+    'manual',
+    'section',
+  ]);
+  const phrases = extractTopicPhrases(question).sort((a, b) => b.length - a.length);
+  const multi = phrases.find((p) => p.split(/\s+/).length >= 2);
+  const tokens = topicTokens(question)
+    .filter((t) => !generic.has(t))
+    .sort((a, b) => b.length - a.length);
+  const primary = multi || tokens[0] || '';
+  if (!primary || primary.length < 3) return false;
+
+  const lower = cleaned.toLowerCase();
+  const primaryRe = escapeRegExp(primary).replace(/\s+/g, '\\s+');
+  const re = new RegExp(`\\b${primaryRe}s?\\b`, 'gi');
+  const occurrences = (lower.match(re) || []).length;
+  // Also count stemmed single tokens from the phrase ("hot"+"work").
+  const parts = primary.split(/\s+/).filter((w) => w.length >= 3 && !generic.has(w));
+  let partHits = 0;
+  for (const p of parts) {
+    const pr = new RegExp(`\\b${escapeRegExp(p)}s?\\b`, 'gi');
+    partHits += (lower.match(pr) || []).length;
+  }
+  const words = lower.split(/\s+/).filter(Boolean).length;
+
+  // Dominated by another theme, topic only incidental.
+  const offTheme =
+    /\b(fire and explosion|cargo spills? on the shore|dangerous action by visitors|berth safety|statement of facts|letter of protest)\b/i.test(
+      lower
+    ) ||
+    (/\b(collision|visitors?|spilled oil|funnel sparks)\b/i.test(lower) &&
+      !/\b(single buoy|conventional buoy|guidelines?\s+on|mooring lines?|mooring tails?|sbm|cbm|messenger|chafe chain|hot work|permit to work)\b/i.test(
+        lower
+      ));
+
+  if (offTheme && occurrences <= 3 && partHits <= 4) return true;
+  if (words >= 100 && occurrences <= 1 && partHits <= 2) return true;
+  if (words >= 60 && occurrences === 0 && partHits <= 1) return true;
+  return false;
+}
+
+/** Extra score for passages that actually define / explain the asked topic. */
+function definitionContentScore(text: string, question: string): number {
+  if (!isDefinitionStyleQuestion(question)) return 0;
+  const cleaned = String(text || '');
+  if (!cleaned) return 0;
+  if (looksLikeKeywordMentionOnly(cleaned, question)) return -1.5;
+
+  let score = 0;
+  const lower = cleaned.toLowerCase();
+  const phrase = phraseMatchScore(cleaned, question);
+  const heading = scoreSectionHeadingMatch(cleaned, question);
+
+  // Named topic section (e.g. "SINGLE BUOY MOORING", "GUIDELINES ON … MOORINGS").
+  if (heading >= 0.75) score += 1.0;
+  else if (heading >= 0.65) score += 0.75;
+
+  if (/\b(means|is defined as|refers to|is the process|is a procedure|is an operation|is a system)\b/i.test(lower)) {
+    score += 0.55;
+  }
+  // Prefer PURPOSE / Permit-to-Work system explanations over permit-numbering admin text.
+  if (/\b(purpose|permit to work system|step-?by-?step checklist|identify and control hazards)\b/i.test(lower)) {
+    score += 0.55;
+  }
+  if (/\bguidelines?\s+on\b/i.test(lower) && phrase >= 0.65) score += 0.45;
+  if (/\b(single buoy|conventional buoy|\bsbm\b|\bcbm\b)\b/i.test(lower) && phrase >= 0.55) {
+    score += 0.5;
+  }
+  // Generic procedure/permit language only counts when the real topic is present.
+  if (
+    phrase >= 0.65 &&
+    !onlyWeakSingleTopicHit(cleaned, question) &&
+    /\b(procedure|permit|hazards?|precautions?|requirements?|before entry|entry into|risk assessment|toolbox meeting|personnel)\b/i.test(
+      lower
+    )
+  ) {
+    score += 0.35;
+  }
+  // Operational substance about the topic — not maintenance-only.
+  if (
+    phrase >= 0.65 &&
+    !onlyWeakSingleTopicHit(cleaned, question) &&
+    /\b(operation|alongside|berth|lines?|tended|shall|must|messenger|chafe|winch storage|bow stopper)\b/i.test(
+      lower
+    ) &&
+    !looksLikeMaintenanceSideAnswer(cleaned, question)
+  ) {
+    score += 0.3;
+  }
+  if (phrase >= 0.85 && cleaned.length >= 280) score += 0.25;
+
+  // Penalize weak maintenance / hedge answers for definition questions.
+  if (looksLikeMaintenanceSideAnswer(cleaned, question)) score -= 0.9;
+  if (looksLikeIncidentalTopicDump(cleaned, question)) score -= 1.5;
+  if (/\bi can only provide limited information\b/i.test(lower)) score -= 0.4;
+  if (/\b(course|training|attend(ed)?)\b/i.test(lower) && score < 0.5) score -= 0.35;
+
+  return score;
+}
+
+/**
+ * For "what is…" questions: accept real topical explanation OR solid operational content.
+ * Reject checklist name-drops / training-only / maintenance-only blurbs.
+ */
+function answersDefinitionQuestion(text: string, question: string): boolean {
+  if (!isDefinitionStyleQuestion(question)) return true;
+  if (looksLikeKeywordMentionOnly(text, question)) return false;
+  if (looksLikeMaintenanceSideAnswer(text, question)) return false;
+  if (looksLikeIncidentalTopicDump(text, question)) return false;
+  // Multi-word topics ("hot work", "enclosed space") must appear — not just "work"/"entry".
+  if (primaryMultiWordTopic(question) && !textHasPrimaryTopic(text, question)) {
+    return false;
+  }
+  if (definitionContentScore(text, question) >= 0.35) return true;
+  if (scoreSectionHeadingMatch(text, question) >= 0.65) return true;
+
+  const phrase = phraseMatchScore(text, question);
+  const lower = text.toLowerCase();
+  // Enough substance about the topic even without a dictionary-style definition.
+  return (
+    text.trim().length >= 120 &&
+    phrase >= 0.7 &&
+    !onlyWeakSingleTopicHit(text, question) &&
+    /\b(procedure|operation|requirement|shall|must|permit|hazard|entry|contingency|guidelines?|buoy|alongside|berth|lines?)\b/i.test(
+      lower
+    ) &&
+    !looksLikeIncidentalTopicDump(text, question)
+  );
+}
+
+/** Rank how well a candidate answers a definition-style question (higher = better). */
+function explanationRankScore(text: string, question: string, headingScore = 0): number {
+  let score = definitionContentScore(text, question);
+  score += headingScore * 0.5;
+  score += phraseMatchScore(text, question) * 0.35;
+  score += Math.min(String(text || '').length / 800, 0.4);
+  if (looksLikeMaintenanceSideAnswer(text, question)) score -= 1.2;
+  return score;
+}
+
 function sourceFromHit(hit: AnswerHit): SourceLike {
   const pageLabel = buildPageLabel(hit.physicalPage);
   const excerpt = hit.sentence.trim().slice(0, 280);
@@ -156,17 +534,127 @@ export function rankAndCapSources(
 }
 
 function isNotFoundAnswer(answer: string): boolean {
-  return /could not find|not found in the (available )?documents|not found in the knowledge base|not found in the selected categor/i.test(
-    answer
+  const a = String(answer || '').trim();
+  if (!a) return true;
+  // Whole answer is an unanswered marker (after sanitize strips these from mixed replies).
+  if (/^\s*(?:>\s*)?\*{0,2}\s*UNANSWERED\b/i.test(a)) return true;
+  return /could not find|not found in the (available )?documents|not found in the knowledge base|not found in the selected categor|no relevant results were found/i.test(
+    a
   );
 }
 
 function notFoundInSelectedCategoriesMessage(categoryIds?: number[]): string {
   const n = categoryIds?.length ?? 0;
   if (n <= 1) {
-    return 'The given question was not found in the selected category.';
+    return 'No relevant results were found in the selected category. Clear the category filter (or choose CYM / SOM / Safety) to search all manuals.';
   }
-  return 'The given question was not found in the selected categories.';
+  return 'No relevant results were found in the selected categories. Clear the category filters to search all manuals.';
+}
+
+/** Unrelated intro/profile pages that keyword search sometimes surfaces. */
+function looksLikeOffTopicManualDump(text: string): boolean {
+  const t = String(text || '').trim();
+  if (!t) return false;
+  return (
+    /^(?:\d+\s+)?(?:company\s+profile|introduction\s+of\s+the\s+company|code\s+of\s+ethics|vision\s*:|mission\s*:)/i.test(
+      t
+    ) ||
+    /\b1\s+introduction\s+of\s+the\s+company\b/i.test(t) ||
+    (/\bcompany\s+profile\b/i.test(t) && !/\bverif/i.test(t) && t.length < 900)
+  );
+}
+
+/**
+ * Answers that only point elsewhere ("refer to the policy…") without stating the content.
+ * Common weak CTOM/OTOM hits for company-wide policy questions.
+ */
+function looksLikeReferralOnlyAnswer(text: string, question: string): boolean {
+  const t = String(text || '').trim();
+  if (!t || t.length > 700) return false;
+  const refers =
+    /\brefer(s|red)?\s+to\b/i.test(t) ||
+    /\bsee\s+(also\s+)?(the\s+)?(company'?s?\s+)?[^.()]{0,40}policy\b/i.test(t) ||
+    /\bas\s+per\s+(the\s+)?(company'?s?\s+)?[^.()]{0,40}policy\b/i.test(t);
+  if (!refers) return false;
+
+  // Asking what a policy *is* — a referral is not an answer.
+  if (/\b(what\s+is|define|explain|describe)\b/i.test(question) && /\bpolicy\b/i.test(question)) {
+    return true;
+  }
+  return t.length < 280;
+}
+
+function looksLikeNumberedSectionDump(text: string): boolean {
+  const t = String(text || '').trim();
+  // e.g. "2.5 INTOXICATED PERSONS Refer to the company's…"
+  return /^\d+(\.\d+)+\s+[A-Z][A-Z\s/\-]{2,60}\b/.test(t);
+}
+
+/**
+ * True when the answer/passage actually addresses the question topic.
+ * Category mode uses a stricter bar so weak keyword hits become "not found".
+ */
+export function isAnswerRelevantToQuestion(
+  text: string,
+  question: string,
+  options?: { strict?: boolean }
+): boolean {
+  const cleaned = sanitizeChatAnswer(text);
+  if (!cleaned || cleaned.length < 40 || isNotFoundAnswer(cleaned) || looksLikeRawDump(cleaned)) {
+    return false;
+  }
+  if (looksLikeOffTopicManualDump(cleaned)) return false;
+  if (looksLikeNumberedSectionDump(cleaned)) return false;
+  if (looksLikeReferralOnlyAnswer(cleaned, question)) return false;
+  if (looksLikeKeywordMentionOnly(cleaned, question)) return false;
+  if (looksLikeMaintenanceSideAnswer(cleaned, question)) return false;
+  if (looksLikeIncidentalTopicDump(cleaned, question)) return false;
+  if (isDefinitionStyleQuestion(question) && !answersDefinitionQuestion(cleaned, question)) {
+    return false;
+  }
+  if (primaryMultiWordTopic(question) && !textHasPrimaryTopic(cleaned, question)) {
+    return false;
+  }
+
+  const phrase = phraseMatchScore(cleaned, question);
+  const coverage = topicCoverage(cleaned, question);
+  const topics = topicTokens(question);
+  // Include short topic words from multi-word phrases ("hot work") — not only long tokens.
+  const phraseWords = extractTopicPhrases(question)
+    .flatMap((p) => p.split(/\s+/))
+    .map(normalizeToken)
+    .filter((w) => w.length >= 3 && !QUESTION_STOP.has(w) && !WEAK_SINGLE_TOPIC_WORDS.has(w));
+  const distinctive = topics.filter((t) => t.length >= 6 && !WEAK_SINGLE_TOPIC_WORDS.has(t));
+  const mustHave = Array.from(
+    new Set(
+      distinctive.length > 0
+        ? [...distinctive, ...phraseWords.filter((w) => w.length >= 3)]
+        : topics.length > 0
+          ? topics.filter((t) => !WEAK_SINGLE_TOPIC_WORDS.has(t))
+          : phraseWords
+    )
+  ).slice(0, 4);
+  const hasCore =
+    mustHave.length === 0 ||
+    mustHave.every((t) => textHasNormalizedToken(cleaned, t));
+
+  const strict = Boolean(options?.strict);
+  if (strict) {
+    // Require the distinctive topic word(s) AND a real phrase/coverage signal.
+    // "what is X policy" needs more than a one-line operational note.
+    const policyQuestion = /\bpolicy\b/i.test(question);
+    if (policyQuestion && cleaned.length < 120) return false;
+    // Prefer an actual phrase hit for category mode (stops accountant/banking false matches).
+    if (phrase < 0.55 && coverage < 0.85) return false;
+    if (onlyWeakSingleTopicHit(cleaned, question)) return false;
+    return hasCore && (phrase >= 0.7 || coverage >= 0.85);
+  }
+  // Non-strict (all-manuals path): high topic coverage alone is enough for single-word
+  // questions like "what is mooring?" where older phrase extraction produced 0.
+  if (onlyWeakSingleTopicHit(cleaned, question) && primaryMultiWordTopic(question)) {
+    return false;
+  }
+  return hasCore && (phrase >= 0.5 || coverage >= 0.65 || (coverage >= 0.5 && phrase >= 0.35));
 }
 
 /** Build PDF deep links from existing page numbers — never re-scan the PDF. */
@@ -206,10 +694,18 @@ export function finalizeSourceLinks(auth: string, sources: SourceLike[]): Source
 function looksLikeRawDump(answer: string): boolean {
   const a = answer || '';
   if (
-    /document number|electronic copy|uncontrolled if printed|page\s+number\s*:|page\s+\d+\s+of\s+\d+|issue\s+no\s*:|operating\s+manual|section\s*:\s*\d+/i.test(
+    /document number|electronic copy|uncontrolled(?:\s+copy)?,?\s*if printed|page\s+number\s*:|page\s+\d+\s+of\s+\d+|issue\s+no\s*:|operating\s+manual|section\s*:\s*\d+/i.test(
       a
     )
   ) {
+    return true;
+  }
+  // Numbered section heading dumps: "2.5 INTOXICATED PERSONS …"
+  if (/^\d+(\.\d+)+\s+[A-Z][A-Z\s/\-]{2,60}\b/.test(a.trim())) {
+    return true;
+  }
+  // Starts mid-sentence / mid-header residue (broken extract).
+  if (/^[a-z]/.test(a.trim()) && !/^(e\.g\.|i\.e\.|[a-z]\))\s/i.test(a.trim())) {
     return true;
   }
   // Long low-punctuation paste of a chunk
@@ -224,15 +720,29 @@ export function sanitizeChatAnswer(answer: string): string {
   let text = String(answer || '').trim();
   if (!text) return '';
 
+  // Keep useful excerpts; drop self-contradicting UNANSWERED tails the model appends.
+  text = text.replace(/(?:>\s*)?\*{0,2}\s*UNANSWERED:?\s*\*{0,2}\s*[^\n]*/gi, '');
+  text = text.replace(
+    /\n?\s*However,\s*(?:a full definition|the (?:exact )?definition)[^.]*\./gi,
+    ''
+  );
+  text = text.replace(
+    /\n?\s*However,\s*[^.]*not explicitly (?:provided|stated|defined)[^.]*\./gi,
+    ''
+  );
+
   text = text.replace(
     /\b(COMPANY|SHIP|SAFETY|HEALTH|CHEMICAL)\s+[A-Z][A-Z\s/\-]{0,40}MANUAL\b/gi,
     ''
   );
   text = text.replace(/\bSECTION\s*:\s*\d+\s*[-–—]?\s*[A-Z][A-Z\s]{0,40}/gi, '');
   text = text.replace(/\bPage\s+Number\s*:\s*[^\n.]{0,80}/gi, '');
+  text = text.replace(/\bPage\s+No\s*:?\s*\d+(\s+of\s+\d+)?\b/gi, '');
   text = text.replace(/\bPage\s+\d+\s+of\s+\d+\b/gi, '');
   text = text.replace(/\bIssue\s+No\s*:?\s*\d+\b/gi, '');
-  text = text.replace(/\b(?:COM|SOM|SMA|HSEM|CTOM)\s*:\s*\d+\s*:\s*/gi, '');
+  text = text.replace(/\b(?:COM|SOM|SMA|HSEM|CTOM|OTOM)\s*:\s*\d+\s*:\s*/gi, '');
+  text = text.replace(/\bUNCONTROLLED(?:\s+COPY)?,?\s*IF\s+PRINTED\b/gi, '');
+  text = text.replace(/\bELECTRONIC\s+COPY\b/gi, '');
   text = text.replace(/\s{2,}/g, ' ').trim();
 
   // Drop leading chrome-only residue
@@ -256,26 +766,54 @@ function scoreSectionHeadingMatch(pageText: string, question: string): number {
   const q = question.trim();
   if (q.length < 5) return 0;
 
-  const qUpper = q.toUpperCase();
   const content = stripBoilerplate(pageText);
+  const qUpper = q.toUpperCase();
+  // Prefer topic words ("MOORING") over the full question ("WHAT IS MOORING?").
+  const topics = [
+    ...extractTopicPhrases(question),
+    ...topicTokens(question),
+  ]
+    .map((t) => t.toUpperCase())
+    .filter((t) => t.length >= 4)
+    .sort((a, b) => b.length - a.length);
 
+  let best = 0;
   for (const line of content.split('\n')) {
     const trimmed = line.trim();
     if (trimmed.length > 160) continue;
 
     const upper = trimmed.toUpperCase();
-    if (!upper.includes(qUpper)) continue;
-
     // Skip index/TOC lines like "OIL RECORD BOOK .... 14"
     if (/[\s\.]{2,}\d{1,4}\s*$/.test(trimmed)) continue;
 
-    // "4.2.22 OIL RECORD BOOK ENTRIES (ORB - Part 1)"
-    if (/\d+\.\d+(\.\d+)?\s+/.test(trimmed)) return 0.9;
-    if (upper === qUpper) return 0.85;
-    if (trimmed.length < 90) return 0.7;
+    const hitFull = upper.includes(qUpper);
+    const hitTopic = topics.some((t) => upper.includes(t));
+    if (!hitFull && !hitTopic) continue;
+
+    // Numbered section heading with topic word → strong match
+    // e.g. "3.5.10 GUIDELINES ON MANAGEMENT OF MOORINGS"
+    if (/\d+\.\d+(\.\d+)?\s+/.test(trimmed) && hitTopic) {
+      best = Math.max(best, 0.9);
+      continue;
+    }
+    if (hitFull && /\d+\.\d+(\.\d+)?\s+/.test(trimmed)) {
+      best = Math.max(best, 0.9);
+      continue;
+    }
+    if (hitFull && upper === qUpper) {
+      best = Math.max(best, 0.85);
+      continue;
+    }
+    if (hitTopic && trimmed.length < 100) {
+      best = Math.max(best, 0.75);
+      continue;
+    }
+    if (hitFull && trimmed.length < 90) {
+      best = Math.max(best, 0.7);
+    }
   }
 
-  return 0;
+  return best;
 }
 
 function looksLikeTocPage(content: string): boolean {
@@ -526,11 +1064,13 @@ export async function resolveSessionMessage(
   rawSources: SourceLike[] | null | undefined
 ): Promise<{ answer: string; is_answered: boolean; sources: SourceLike[] }> {
   const cleaned = sanitizeChatAnswer(answer);
+  const weakDef = isWeakDefinitionAnswer(cleaned, question);
   const answered =
     isAnswered &&
     Boolean(cleaned) &&
     !isNotFoundAnswer(cleaned) &&
-    !looksLikeRawDump(cleaned);
+    !looksLikeRawDump(cleaned) &&
+    !weakDef;
   let sources = rankAndCapSources(
     Array.isArray(rawSources) ? rawSources : [],
     cleaned,
@@ -544,7 +1084,9 @@ export async function resolveSessionMessage(
 
   if (!answered) {
     return {
-      answer: cleaned || answer,
+      answer: weakDef
+        ? 'I could not find this information in the available documents.'
+        : cleaned || answer,
       is_answered: false,
       sources: auth && sources.length ? finalizeSourceLinks(auth, sources) : [],
     };
@@ -610,6 +1152,318 @@ async function correctEarlySourcePages(
   return dedupeSources(corrected);
 }
 
+/** Related PDF cards under the single best answer (not multiple answer blocks). */
+const MAX_RELATED_PDFS = 3;
+
+/**
+ * Soft cap when the library is large (full PDF parse is expensive).
+ * With a small library (≤ this many ready PDFs), probe/scan every manual.
+ */
+const MAX_MULTI_PROBE_DOCS = 4;
+const SMALL_LIBRARY_SCAN_ALL = 20;
+
+export type AnswerBlockLike = {
+  answer: string;
+  sources: SourceLike[];
+  document_title?: string;
+  category_name?: string;
+};
+
+function uniqueDocIdsFromSources(sources: SourceLike[]): number[] {
+  const seen = new Set<number>();
+  const ids: number[] = [];
+  for (const src of sources) {
+    const id = getFileId(src);
+    if (id > 0 && !seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids;
+}
+
+function isUsableBlockAnswer(text: string, question: string, context = ''): boolean {
+  if (!text || text.length < 40 || looksLikeRawDump(text) || isNotFoundAnswer(text)) {
+    return false;
+  }
+  const ctx = context || text;
+  return (
+    phraseMatchScore(text, question) >= 0.45 ||
+    topicCoverage(text, question) >= 0.5 ||
+    phraseMatchScore(ctx, question) >= 0.55
+  );
+}
+
+function sourceExcerpt(src: SourceLike): string {
+  return String(src.excerpt ?? src.snippet ?? '').trim();
+}
+
+function sourceToBlockSource(src: SourceLike, rank: number): SourceLike {
+  const page = getPage(src);
+  const pageLabel = page ? buildPageLabel(page) : (src.page_label ?? src.pageLabel ?? null);
+  return {
+    ...src,
+    relevance_rank: rank,
+    page_label: pageLabel,
+    pageLabel,
+  };
+}
+
+/**
+ * Pick manuals most likely to answer the question.
+ * Small libraries (≤20 ready PDFs): probe every manual.
+ * Larger libraries: seed docs + top title/topic matches (capped).
+ */
+async function pickMultiProbeDocIds(
+  auth: string,
+  question: string,
+  seedIds: number[]
+): Promise<number[]> {
+  const docs = await listReadyPdfDocuments(auth);
+  if (docs.length === 0) {
+    return seedIds.filter((id) => id > 0).slice(0, MAX_MULTI_PROBE_DOCS);
+  }
+
+  const probeLimit =
+    docs.length <= SMALL_LIBRARY_SCAN_ALL ? docs.length : MAX_MULTI_PROBE_DOCS;
+
+  // Small library — scan everything; title ranking alone often misses the right manual.
+  if (docs.length <= SMALL_LIBRARY_SCAN_ALL) {
+    const seed = seedIds.filter((id) => id > 0);
+    const seen = new Set(seed);
+    const rest = docs.map((d) => d.id).filter((id) => id > 0 && !seen.has(id));
+    return [...seed, ...rest].slice(0, probeLimit);
+  }
+
+  const tokens = significantTokens(question);
+  const phrases = extractTopicPhrases(question);
+  const seed = new Set(seedIds.filter((id) => id > 0));
+
+  const scored = docs.map((doc) => {
+    const name = `${doc.title} ${doc.original_filename || ''}`.toLowerCase();
+    let score = seed.has(doc.id) ? 20 : 0;
+    for (const p of phrases) {
+      if (name.includes(p)) score += 8;
+    }
+    for (const t of tokens) {
+      if (name.includes(t) || name.includes(normalizeToken(t))) score += 2;
+    }
+    if (/\b(hsem|otom|ctom|som|com|sma|safety|health|tanker|operating|ship)\b/i.test(name)) {
+      score += 3;
+    }
+    return { id: doc.id, score };
+  });
+
+  scored.sort((a, b) => b.score - a.score || a.id - b.id);
+
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const id of seedIds) {
+    if (id > 0 && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  for (const row of scored) {
+    if (out.length >= probeLimit) break;
+    if (!seen.has(row.id) && row.score > 0) {
+      seen.add(row.id);
+      out.push(row.id);
+    }
+  }
+  return out;
+}
+
+/** Soft accept gate for extractive answers — prefers recall of real PDF content. */
+function isAcceptableExtract(text: string, question: string): boolean {
+  const cleaned = sanitizeChatAnswer(text);
+  if (!cleaned || cleaned.length < 60) return false;
+  if (isNotFoundAnswer(cleaned)) return false;
+  if (looksLikeRawDump(cleaned) || looksLikeRawDump(text)) return false;
+  if (looksLikeOffTopicManualDump(cleaned)) return false;
+  if (looksLikeMaintenanceSideAnswer(cleaned, question)) return false;
+  if (looksLikeIncidentalTopicDump(cleaned, question)) return false;
+  if (looksLikeKeywordMentionOnly(cleaned, question)) return false;
+  if (primaryMultiWordTopic(question) && !textHasPrimaryTopic(cleaned, question)) {
+    return false;
+  }
+
+  const phrase = phraseMatchScore(cleaned, question);
+  const coverage = topicCoverage(cleaned, question);
+  if (phrase >= 0.7 && cleaned.length >= 80 && !onlyWeakSingleTopicHit(cleaned, question)) {
+    return true;
+  }
+  if (phrase >= 0.55 && coverage >= 0.5 && cleaned.length >= 100) return true;
+  if (answersDefinitionQuestion(cleaned, question)) return true;
+  return isAnswerRelevantToQuestion(cleaned, question, { strict: false });
+}
+
+/**
+ * When no category is selected: one best answer + related PDF cards (not Answer 1/2/3).
+ * Prefers indexed chunks (stable) then PDF probes with deterministic ranking.
+ */
+export async function resolveMultiDocumentReplies(
+  auth: string,
+  question: string,
+  answer: string,
+  isAnswered: boolean,
+  rawSources: SourceLike[] | null | undefined
+): Promise<{
+  answer: string;
+  is_answered: boolean;
+  sources: SourceLike[];
+}> {
+  if (!auth || !question.trim()) {
+    return { answer, is_answered: isAnswered, sources: [] };
+  }
+
+  const cleanedUpstream = sanitizeChatAnswer(answer);
+  const upstreamSources = Array.isArray(rawSources) ? dedupeSources(rawSources) : [];
+
+  type Candidate = { answer: string; source: SourceLike; rank: number };
+  const candidates: Candidate[] = [];
+
+  const pushCandidate = (blockAnswer: string, source: SourceLike, headingScore = 0) => {
+    if (!isAcceptableExtract(blockAnswer, question)) return;
+    candidates.push({
+      answer: blockAnswer,
+      source: { ...source, relevance_rank: candidates.length + 1 },
+      rank: explanationRankScore(blockAnswer, question, headingScore),
+    });
+  };
+
+  // ── 1) Indexed chunks first (deterministic DB retrieval) ───────────────
+  let chunkSources: SourceLike[] = [];
+  try {
+    chunkSources = (await locateSourcesFromChunks(auth, question, '')) ?? [];
+  } catch {
+    chunkSources = [];
+  }
+
+  const chunkByDoc = new Map<number, SourceLike>();
+  for (const src of [...chunkSources, ...upstreamSources]) {
+    const id = getFileId(src);
+    if (id <= 0) continue;
+    if (!chunkByDoc.has(id)) chunkByDoc.set(id, src);
+  }
+
+  for (const src of Array.from(chunkByDoc.values())) {
+    const excerpt = sourceExcerpt(src);
+    if (excerpt.length < 40) continue;
+    const built = sanitizeChatAnswer(
+      buildDetailedAnswer(excerpt, question, excerpt.slice(0, 160))
+    );
+    pushCandidate(built || excerpt, sourceToBlockSource(src, candidates.length + 1));
+  }
+
+  // ── 2) PDF probe when chunks were thin / weak ──────────────────────────
+  if (candidates.length < 1) {
+    const seedIds = uniqueDocIdsFromSources([...upstreamSources, ...chunkSources]);
+    const probeIds = (await pickMultiProbeDocIds(auth, question, seedIds))
+      .slice()
+      .sort((a, b) => a - b);
+
+    const hitLists = await Promise.all(
+      probeIds.map(async (docId) => {
+        try {
+          return await findTopAnswerHits(auth, question, docId);
+        } catch {
+          return [] as AnswerHit[];
+        }
+      })
+    );
+
+    const hits = hitLists
+      .map((rows) => rows[0])
+      .filter((h): h is AnswerHit => Boolean(h && h.score >= MIN_HIT_SCORE))
+      .sort((a, b) => {
+        const rankA = explanationRankScore(`${a.sentence} ${a.pageText}`, question, a.headingScore);
+        const rankB = explanationRankScore(`${b.sentence} ${b.pageText}`, question, b.headingScore);
+        if (rankB !== rankA) return rankB - rankA;
+        if (b.score !== a.score) return b.score - a.score;
+        if (a.fileId !== b.fileId) return a.fileId - b.fileId;
+        return a.physicalPage - b.physicalPage;
+      })
+      .slice(0, MAX_RELATED_PDFS);
+
+    for (const hit of hits) {
+      const blockAnswer = sanitizeChatAnswer(
+        buildDetailedAnswer(hit.pageText, question, hit.sentence)
+      );
+      pushCandidate(blockAnswer, sourceFromHit(hit), hit.headingScore);
+    }
+  }
+
+  // Never use fluctuating PHP paraphrases for definition-style questions.
+  const upstreamOk =
+    !isDefinitionStyleQuestion(question) &&
+    cleanedUpstream.trim().length >= 40 &&
+    !isNotFoundAnswer(cleanedUpstream) &&
+    !looksLikeRawDump(cleanedUpstream) &&
+    isAcceptableExtract(cleanedUpstream, question);
+
+  if (candidates.length === 0 && upstreamOk && upstreamSources[0]) {
+    pushCandidate(cleanedUpstream, sourceToBlockSource(upstreamSources[0], 1));
+  }
+
+  candidates.sort((a, b) => {
+    if (b.rank !== a.rank) return b.rank - a.rank;
+    const idA = getFileId(a.source);
+    const idB = getFileId(b.source);
+    if (idA !== idB) return idA - idB;
+    return (getPage(a.source) ?? 0) - (getPage(b.source) ?? 0);
+  });
+
+  if (candidates.length === 0) {
+    return resolveAssistantTurn(auth, question, answer, isAnswered, rawSources);
+  }
+
+  const best = candidates[0];
+  const seenDocs = new Set<number>();
+  let relatedSources: SourceLike[] = [];
+  for (const c of candidates) {
+    const id = getFileId(c.source);
+    if (id > 0 && seenDocs.has(id)) continue;
+    if (id > 0) seenDocs.add(id);
+    relatedSources.push({ ...c.source, relevance_rank: relatedSources.length + 1 });
+    if (relatedSources.length >= MAX_RELATED_PDFS) break;
+  }
+
+  if (relatedSources.length < MAX_RELATED_PDFS) {
+    for (const src of chunkSources) {
+      const id = getFileId(src);
+      if (id <= 0 || seenDocs.has(id)) continue;
+      if (phraseMatchScore(sourceExcerpt(src) || String(src.fileName ?? ''), question) < 0.5) {
+        continue;
+      }
+      seenDocs.add(id);
+      relatedSources.push(sourceToBlockSource(src, relatedSources.length + 1));
+      if (relatedSources.length >= MAX_RELATED_PDFS) break;
+    }
+  }
+
+  if (relatedSources.some((src) => isEarlyManualPage(getPage(src)))) {
+    try {
+      relatedSources = await correctEarlySourcePages(
+        auth,
+        question,
+        best.answer,
+        relatedSources
+      );
+    } catch {
+      // Keep pages.
+    }
+  }
+
+  relatedSources = finalizeSourceLinks(auth, relatedSources);
+
+  return {
+    answer: best.answer,
+    is_answered: true,
+    sources: relatedSources,
+  };
+}
+
 /**
  * Resolve one assistant turn: recover missed answers from documents,
  * always ground source pages in PDF content, then attach deep links.
@@ -647,12 +1501,17 @@ export async function resolveAssistantTurn(
 
   const cleanedUpstream = sanitizeChatAnswer(answer);
   const upstreamIsDump = looksLikeRawDump(answer) || looksLikeRawDump(cleanedUpstream);
+  // Trust useful on-topic text even if PHP marked UNANSWERED / is_answered=false.
+  // Reject maintenance-only blurbs for "what is…" — force PDF recovery instead.
   const apiAnswerOk =
-    Boolean(isAnswered) &&
     !isNotFoundAnswer(cleanedUpstream) &&
     !upstreamIsDump &&
+    !looksLikeMaintenanceSideAnswer(cleanedUpstream, question) &&
     cleanedUpstream.trim().length >= 40 &&
-    phraseMatchScore(cleanedUpstream, question) >= 0.35;
+    isAnswerRelevantToQuestion(cleanedUpstream, question, {
+      strict: Boolean(scopedCategoryIds),
+    }) &&
+    answersDefinitionQuestion(cleanedUpstream, question);
 
   // Fast path: PHP already answered. Do not download every PDF (that took 1–2 min).
   // Only fix early/TOC pages via indexed chunks, then return.
@@ -687,12 +1546,114 @@ export async function resolveAssistantTurn(
     }
   }
 
-  const hits = await findTopAnswerHits(auth, question, undefined, scopedCategoryIds);
-  const hit = hits[0] ?? null;
-  const hasScopedHits = Boolean(hit && hit.score >= MIN_HIT_SCORE);
+  // Category mode: if PHP answer is weak, scan every PDF in the selected category.
+  if (scopedCategoryIds && !apiAnswerOk) {
+    const hits = (await findTopAnswerHits(auth, question, undefined, scopedCategoryIds))
+      .filter((h) => {
+        const text = `${h.sentence} ${h.pageText}`;
+        return (
+          !looksLikeKeywordMentionOnly(text, question) &&
+          !looksLikeMaintenanceSideAnswer(text, question) &&
+          answersDefinitionQuestion(text, question)
+        );
+      })
+      .sort((a, b) => {
+        const rankA = explanationRankScore(`${a.sentence} ${a.pageText}`, question, a.headingScore);
+        const rankB = explanationRankScore(`${b.sentence} ${b.pageText}`, question, b.headingScore);
+        if (rankB !== rankA) return rankB - rankA;
+        return b.score - a.score;
+      });
+    const hit = hits[0] ?? null;
+    const hitText = hit ? `${hit.sentence} ${hit.pageText}` : '';
+    if (
+      hit &&
+      hit.score >= MIN_HIT_SCORE &&
+      isAnswerRelevantToQuestion(hitText, question, { strict: true })
+    ) {
+      let extracted = sanitizeChatAnswer(
+        buildDetailedAnswer(hit.pageText, question, hit.sentence)
+      );
+      // Prefer PHP paraphrase only when it explains the topic as well as the extract.
+      if (
+        cleanedUpstream.length >= 80 &&
+        !isNotFoundAnswer(cleanedUpstream) &&
+        !looksLikeMaintenanceSideAnswer(cleanedUpstream, question) &&
+        isAnswerRelevantToQuestion(cleanedUpstream, question, { strict: true }) &&
+        explanationRankScore(cleanedUpstream, question) >=
+          explanationRankScore(extracted, question, hit.headingScore)
+      ) {
+        extracted = cleanedUpstream;
+      }
+      if (
+        !looksLikeMaintenanceSideAnswer(extracted, question) &&
+        isAnswerRelevantToQuestion(extracted, question, { strict: true })
+      ) {
+        const related = hits.slice(0, MAX_RELATED_PDFS).map((h, i) => ({
+          ...sourceFromHit(h),
+          relevance_rank: i + 1,
+        }));
+        return {
+          answer: extracted,
+          is_answered: true,
+          sources: finalizeSourceLinks(auth, related),
+        };
+      }
+    }
 
-  // Strict category mode: no in-scope PDF match and no in-scope citations → not found.
-  if (scopedCategoryIds && !hasScopedHits && inScopeRawSources.length === 0) {
+    // Chunk fallback inside category before giving up.
+    let chunkSources: SourceLike[] = [];
+    try {
+      chunkSources =
+        (await locateSourcesFromChunks(
+          auth,
+          question,
+          cleanedUpstream.slice(0, 400),
+          undefined,
+          scopedCategoryIds
+        )) ?? [];
+    } catch {
+      chunkSources = [];
+    }
+    chunkSources = filterSourcesByCategory(chunkSources, scopedCategoryIds, allowedDocIds);
+    const relevantChunk = chunkSources.find((src) => {
+      const excerpt = String(src.excerpt ?? src.snippet ?? '');
+      const blob = `${excerpt} ${src.document_title ?? src.fileName ?? ''}`;
+      if (looksLikeMaintenanceSideAnswer(excerpt || blob, question)) return false;
+      return (
+        isAnswerRelevantToQuestion(excerpt.length >= 40 ? excerpt : blob, question, {
+          strict: true,
+        }) || phraseMatchScore(blob, question) >= 0.55
+      );
+    });
+    if (relevantChunk) {
+      const excerpt = String(relevantChunk.excerpt ?? relevantChunk.snippet ?? '');
+      const fromChunk =
+        excerpt.length >= 80
+          ? sanitizeChatAnswer(buildDetailedAnswer(excerpt, question, excerpt.slice(0, 120)))
+          : '';
+      const preferUpstream =
+        cleanedUpstream.length >= 80 &&
+        !looksLikeMaintenanceSideAnswer(cleanedUpstream, question) &&
+        isAnswerRelevantToQuestion(cleanedUpstream, question, { strict: true });
+      const answerText =
+        fromChunk &&
+        !looksLikeMaintenanceSideAnswer(fromChunk, question) &&
+        isAnswerRelevantToQuestion(fromChunk, question, { strict: true })
+          ? fromChunk
+          : preferUpstream
+            ? cleanedUpstream
+            : '';
+      if (answerText) {
+        return {
+          answer: answerText,
+          is_answered: true,
+          sources: finalizeSourceLinks(auth, [
+            { ...relevantChunk, relevance_rank: 1 },
+          ]),
+        };
+      }
+    }
+
     return {
       answer: notFoundInSelectedCategoriesMessage(scopedCategoryIds),
       is_answered: false,
@@ -700,41 +1661,80 @@ export async function resolveAssistantTurn(
     };
   }
 
+  // No-category recovery: scan likely PDFs (all of them when the library is small).
+  let hits: AnswerHit[] = [];
+  if (!scopedCategoryIds) {
+    let chunkSources: SourceLike[] = [];
+    try {
+      chunkSources = (await locateSourcesFromChunks(auth, question, cleanedUpstream.slice(0, 400))) ?? [];
+    } catch {
+      chunkSources = [];
+    }
+    const seedIds = uniqueDocIdsFromSources([
+      ...(Array.isArray(rawSources) ? rawSources : []),
+      ...chunkSources,
+    ]);
+    const docIds = await pickMultiProbeDocIds(auth, question, seedIds);
+    if (docIds.length > 0) {
+      const collected = await Promise.all(
+        docIds.map((id) => findTopAnswerHits(auth, question, id))
+      );
+      hits = collected
+        .map((rows) => rows[0])
+        .filter((h): h is AnswerHit => Boolean(h && h.score >= MIN_HIT_SCORE))
+        .sort((a, b) => b.score - a.score);
+    }
+  } else {
+    hits = await findTopAnswerHits(auth, question, undefined, scopedCategoryIds);
+  }
+
+  const hit = hits[0] ?? null;
   const hitText = hit ? `${hit.sentence} ${hit.pageText}` : '';
+  const hasScopedHits = Boolean(
+    hit &&
+      hit.score >= MIN_HIT_SCORE &&
+      isAnswerRelevantToQuestion(hitText, question, { strict: Boolean(scopedCategoryIds) })
+  );
+
+  // Strict category mode: no relevant in-scope PDF match → not found
+  // (even if PHP returned some unrelated citation cards).
+  if (scopedCategoryIds && !hasScopedHits) {
+    // Only keep the upstream answer if it itself is clearly on-topic.
+    if (!isAnswerRelevantToQuestion(cleanedUpstream, question, { strict: true })) {
+      return {
+        answer: notFoundInSelectedCategoriesMessage(scopedCategoryIds),
+        is_answered: false,
+        sources: [],
+      };
+    }
+  }
+
   const hitPhrase = hit ? phraseMatchScore(hitText, question) : 0;
   const hitCoverage = hit ? topicCoverage(hitText, question) : 0;
   const strongPdfHit =
     Boolean(hit) &&
+    isAnswerRelevantToQuestion(hitText, question, { strict: Boolean(scopedCategoryIds) }) &&
     (hitPhrase >= 0.65 || (hit!.score >= 0.85 && hitCoverage >= 0.6));
 
   const apiTopicWeak =
     Boolean(cleanedUpstream) &&
     !isNotFoundAnswer(cleanedUpstream) &&
-    phraseMatchScore(cleanedUpstream, question) < 0.5 &&
-    topicCoverage(cleanedUpstream, question) < 0.6;
+    !isAnswerRelevantToQuestion(cleanedUpstream, question, {
+      strict: Boolean(scopedCategoryIds),
+    });
 
   const needsBetterAnswer =
-    !isAnswered ||
-    isNotFoundAnswer(cleanedUpstream) ||
-    upstreamIsDump ||
+    !apiAnswerOk ||
     cleanedUpstream.trim().length < 25 ||
-    Boolean(scopedCategoryIds && isAnswered && !hasScopedHits && inScopeRawSources.length === 0);
+    Boolean(scopedCategoryIds && apiAnswerOk && !hasScopedHits);
 
-  const preferScopedRecovery = Boolean(
-    scopedCategoryIds && hasScopedHits && (hitPhrase >= 0.55 || hitCoverage >= 0.6)
-  );
+  const preferScopedRecovery = Boolean(scopedCategoryIds && hasScopedHits && strongPdfHit);
 
   let finalAnswer =
-    scopedCategoryIds && !hasScopedHits && inScopeRawSources.length === 0
-      ? ''
-      : cleanedUpstream;
-  let finalAnswered =
-    Boolean(isAnswered) &&
-    !isNotFoundAnswer(cleanedUpstream) &&
-    !upstreamIsDump &&
-    !(scopedCategoryIds && !hasScopedHits && inScopeRawSources.length === 0);
+    scopedCategoryIds && !hasScopedHits ? '' : cleanedUpstream;
+  let finalAnswered = apiAnswerOk && !(scopedCategoryIds && !hasScopedHits);
 
-  if (scopedCategoryIds && finalAnswered && !hasScopedHits && inScopeRawSources.length === 0) {
+  if (scopedCategoryIds && finalAnswered && !hasScopedHits) {
     finalAnswered = false;
     finalAnswer = '';
   }
@@ -748,23 +1748,17 @@ export async function resolveAssistantTurn(
     (needsBetterAnswer || preferScopedRecovery || (strongPdfHit && apiTopicWeak));
 
   if (shouldRecoverFromPdf) {
-    const llmPassages = hits.slice(0, 3).map((h) => ({
-      fileName: h.fileName,
-      page: h.physicalPage,
-      text: h.pageText,
-    }));
-    const synthesized = await synthesizeAnswerFromPassages(question, llmPassages);
     const extractedRaw = buildDetailedAnswer(hit!.pageText, question, hit!.sentence);
     const extracted = sanitizeChatAnswer(extractedRaw);
-
-    // Prefer paraphrased synthesis; use extract only if clean and not a dump.
     let candidate =
-      synthesized && !looksLikeRawDump(synthesized) ? sanitizeChatAnswer(synthesized) : '';
-    if (!candidate && extracted && !looksLikeRawDump(extracted) && extracted.length >= 40) {
-      candidate = extracted;
-    }
+      extracted && !looksLikeRawDump(extracted) && extracted.length >= 40 ? extracted : '';
 
-    if (candidate && candidate.length >= 15 && !isNotFoundAnswer(candidate)) {
+    if (
+      candidate &&
+      candidate.length >= 15 &&
+      !isNotFoundAnswer(candidate) &&
+      isAnswerRelevantToQuestion(candidate, question, { strict: Boolean(scopedCategoryIds) })
+    ) {
       finalAnswer = candidate;
       finalAnswered = true;
     }
@@ -778,48 +1772,46 @@ export async function resolveAssistantTurn(
       extracted &&
       extracted.length >= 40 &&
       !looksLikeRawDump(extracted) &&
-      (phraseMatchScore(extracted, question) >= 0.55 ||
-        topicCoverage(extracted, question) >= 0.6);
+      isAnswerRelevantToQuestion(extracted, question, { strict: Boolean(scopedCategoryIds) });
     if (ok) {
       finalAnswer = extracted;
       finalAnswered = true;
     }
   }
 
+  finalAnswer = sanitizeChatAnswer(finalAnswer);
   if (
     finalAnswered &&
-    hit &&
-    strongPdfHit &&
-    !looksLikeRawDump(finalAnswer) &&
-    finalAnswer.trim().length < 120 &&
-    phraseMatchScore(hit.pageText, question) >= 0.55
+    (looksLikeRawDump(finalAnswer) ||
+      finalAnswer.trim().length < 25 ||
+      looksLikeOffTopicManualDump(finalAnswer) ||
+      !isAnswerRelevantToQuestion(finalAnswer, question, {
+        strict: Boolean(scopedCategoryIds),
+      }))
   ) {
-    // Optionally expand a very short paraphrase via synthesis only (never raw dump).
-    const llmPassages = [
-      { fileName: hit.fileName, page: hit.physicalPage, text: hit.pageText },
-    ];
-    const synthesized = await synthesizeAnswerFromPassages(question, llmPassages);
-    const cleanSynth = synthesized ? sanitizeChatAnswer(synthesized) : '';
-    if (
-      cleanSynth &&
-      !looksLikeRawDump(cleanSynth) &&
-      cleanSynth.length > finalAnswer.trim().length * 1.3
-    ) {
-      finalAnswer = cleanSynth;
-    }
-  }
-
-  finalAnswer = sanitizeChatAnswer(finalAnswer);
-  if (finalAnswered && (looksLikeRawDump(finalAnswer) || finalAnswer.trim().length < 25)) {
     finalAnswered = false;
     finalAnswer = '';
+  }
+
+  // Salvage: useful on-topic text must never ship as "Not found" with empty sources.
+  if (
+    !finalAnswered &&
+    cleanedUpstream.trim().length >= 80 &&
+    !isNotFoundAnswer(cleanedUpstream) &&
+    !looksLikeRawDump(cleanedUpstream) &&
+    isAnswerRelevantToQuestion(cleanedUpstream, question, {
+      strict: Boolean(scopedCategoryIds),
+    })
+  ) {
+    finalAnswer = cleanedUpstream;
+    finalAnswered = true;
   }
 
   if (!finalAnswered) {
     return {
       answer: scopedCategoryIds
         ? notFoundInSelectedCategoriesMessage(scopedCategoryIds)
-        : finalAnswer || answer,
+        : 'I could not find this information in the available documents.',
       is_answered: false,
       sources: [],
     };
@@ -1074,6 +2066,7 @@ function topicTokens(question: string): string[] {
  * Multi-word topic phrases from the question
  * e.g. "superintendent inspections" from
  * "How often do superintendent inspections happen?"
+ * Also includes single distinctive topic words ("mooring" from "what is mooring?").
  */
 function extractTopicPhrases(question: string): string[] {
   const words = question
@@ -1089,7 +2082,32 @@ function extractTopicPhrases(question: string): string[] {
   for (let i = 0; i < words.length - 2; i++) {
     phrases.push(`${words[i]} ${words[i + 1]} ${words[i + 2]}`);
   }
-  return Array.from(new Set(phrases));
+  // Single-topic questions ("what is mooring?") otherwise produce zero phrases.
+  // Keep short words that form multi-word topics ("hot" in "hot work").
+  for (const w of words) {
+    if (w.length >= 4 || (w.length >= 3 && words.length >= 2)) phrases.push(w);
+  }
+
+  // Procedure ↔ permit aliases (users ask "hot work procedure"; manuals say "Hot Work Permit").
+  const aliased: string[] = [];
+  for (const p of phrases) {
+    if (/\bprocedure\b/.test(p)) {
+      aliased.push(p.replace(/\bprocedure\b/g, 'permit'));
+      aliased.push(p.replace(/\bprocedures?\b/g, 'permit'));
+    }
+    if (/\bpermit\b/.test(p)) {
+      aliased.push(p.replace(/\bpermit\b/g, 'procedure'));
+    }
+  }
+  if (/\bhot\s+work\b/i.test(question)) {
+    // Do NOT alias bare "permit to work" — that matches every PTW (small craft, etc.).
+    aliased.push('hot work', 'hot work permit', 'hot work procedure', 'hot work certificate');
+  }
+  if (/\benclosed\s+space\b/i.test(question)) {
+    aliased.push('enclosed space', 'enclosed space entry', 'entry into enclosed space');
+  }
+
+  return Array.from(new Set([...phrases, ...aliased]));
 }
 
 function textHasNormalizedToken(haystack: string, token: string): boolean {
@@ -1106,16 +2124,28 @@ function phraseMatchScore(text: string, question: string): number {
 
   let best = 0;
   for (const phrase of phrases) {
+    const parts = phrase.split(' ');
+    if (parts.length === 1) {
+      const w = parts[0];
+      if (
+        textHasNormalizedToken(lower, w) ||
+        new RegExp(`\\b${escapeRegExp(w)}s?\\b`, 'i').test(lower)
+      ) {
+        // "work" / "entry" alone must not beat real multi-word topics.
+        best = Math.max(best, WEAK_SINGLE_TOPIC_WORDS.has(w) ? 0.25 : 0.85);
+      }
+      continue;
+    }
     if (lower.includes(phrase)) {
-      best = Math.max(best, phrase.split(' ').length >= 3 ? 1 : 0.85);
+      best = Math.max(best, parts.length >= 3 ? 1 : 0.85);
       continue;
     }
     // Plural/stem tolerant: "superintendent inspection" ≈ "superintendent inspections"
-    const parts = phrase.split(' ').map(normalizeToken);
-    if (parts.every((p) => textHasNormalizedToken(lower, p))) {
+    const normalizedParts = parts.map(normalizeToken);
+    if (normalizedParts.every((p) => textHasNormalizedToken(lower, p))) {
       // consecutive-ish presence of both topic words
-      const idxs = parts.map((p) => {
-        const re = new RegExp(`\\b${p}s?\\b`, 'i');
+      const idxs = normalizedParts.map((p) => {
+        const re = new RegExp(`\\b${escapeRegExp(p)}s?\\b`, 'i');
         const m = lower.match(re);
         return m?.index ?? -1;
       });
@@ -1328,6 +2358,7 @@ function isBoilerplateLine(line: string): boolean {
     l.includes('revision number') ||
     l.includes('operating manual') ||
     l.includes('issue no') ||
+    /^page\s+(no|number)\s*:?\s*\d+(\s+of\s+\d+)?/i.test(l) ||
     /^page\s+number\s*:/i.test(l) ||
     /^section\s*:?\s*\d+/i.test(l) ||
     /^page\s+\d+\s+of\s+\d+/i.test(l) ||
@@ -1377,6 +2408,9 @@ function scoreSentence(sentence: string, question: string): number {
 
   // Strong boost for exact topic phrase match — this is the key signal.
   score += phraseBoost * 0.55;
+
+  // Definition questions: prefer explanations, penalize name-drop / training-only hits.
+  score += definitionContentScore(cleaned, question);
 
   // Frequency / schedule cues only count when the topic is also present.
   // Otherwise "ANNUAL INSPECTION" wins for "superintendent inspections" questions.
@@ -1429,6 +2463,13 @@ function buildDetailedAnswer(
     ) {
       score += 0.5;
     }
+    score += definitionContentScore(units[i], question);
+    score += explanationRankScore(units[i], question) * 0.35;
+    if (looksLikeSectionHeading(units[i]) && phraseMatchScore(units[i], question) >= 0.65) {
+      score += 0.8;
+    }
+    if (looksLikeKeywordMentionOnly(units[i], question)) score -= 1;
+    if (looksLikeMaintenanceSideAnswer(units[i], question)) score -= 1.2;
     if (score > bestScore) {
       bestScore = score;
       bestIdx = i;
@@ -1679,10 +2720,21 @@ async function findTopAnswerHits(
 
       const stripped = stripBoilerplate(content);
       if (stripped.length < 40) return;
+      if (looksLikeKeywordMentionOnly(stripped, question)) return;
+      if (looksLikeMaintenanceSideAnswer(stripped, question) && scoreSectionHeadingMatch(content, question) < 0.65) {
+        return;
+      }
+      if (looksLikeIncidentalTopicDump(stripped, question)) return;
 
       const headingScore = scoreSectionHeadingMatch(content, question);
       const pagePhrase = phraseMatchScore(content, question);
       const pageCoverage = topicCoverage(content, question);
+      const defScore = definitionContentScore(stripped, question);
+
+      // Definition questions: skip pages that only name-drop the topic.
+      if (isDefinitionStyleQuestion(question) && defScore < 0 && headingScore < 0.65) {
+        return;
+      }
 
       const makeHit = (sentence: string, score: number): AnswerHit => ({
         fileId: doc.id,
@@ -1703,7 +2755,7 @@ async function findTopAnswerHits(
           .map((sentence) => ({ sentence, score: scoreSentence(sentence, question) }))
           .sort((a, b) => b.score - a.score);
         const sentence = ranked[0]?.sentence || stripped.slice(0, 280);
-        const score = headingScore + (ranked[0]?.score ?? 0) + pagePhrase * 0.2;
+        const score = headingScore + (ranked[0]?.score ?? 0) + pagePhrase * 0.2 + defScore;
         const hit = makeHit(sentence, score);
         if (!bestInDoc || hit.score > bestInDoc.score) bestInDoc = hit;
         return;
@@ -1714,16 +2766,19 @@ async function findTopAnswerHits(
           .map((sentence) => ({ sentence, score: scoreSentence(sentence, question) }))
           .sort((a, b) => b.score - a.score);
         const sentence = ranked[0]?.sentence || stripped.slice(0, 280);
-        const score = headingScore + (ranked[0]?.score ?? 0) + 0.2 + pagePhrase * 0.25;
+        const score =
+          headingScore + (ranked[0]?.score ?? 0) + 0.2 + pagePhrase * 0.25 + defScore;
         const hit = makeHit(sentence, score);
         if (!bestInDoc || hit.score > bestInDoc.score) bestInDoc = hit;
       }
 
       for (const sentence of splitSentences(content)) {
+        if (looksLikeKeywordMentionOnly(sentence, question)) continue;
         let score = scoreSentence(sentence, question);
         // Page-level topic context helps when the sentence is short but on-topic.
         if (pagePhrase >= 0.65) score += 0.15;
         if (pageCoverage >= 0.5) score += 0.08;
+        score += defScore * 0.5;
         if (score < MIN_HIT_SCORE) continue;
 
         const hit = makeHit(sentence, score);
@@ -1736,9 +2791,21 @@ async function findTopAnswerHits(
 
   // Keep only hits that stay competitive with the best match.
   if (hits.length === 0) return [];
+
+  // For "what is…" prefer explanatory / section-headed pages over raw keyword score.
+  if (isDefinitionStyleQuestion(question)) {
+    hits.sort((a, b) => {
+      const rankA = explanationRankScore(`${a.sentence} ${a.pageText}`, question, a.headingScore);
+      const rankB = explanationRankScore(`${b.sentence} ${b.pageText}`, question, b.headingScore);
+      if (rankB !== rankA) return rankB - rankA;
+      return b.score - a.score;
+    });
+  }
+
   const topScore = hits[0].score;
   const relativeFloor = Math.max(MIN_HIT_SCORE, topScore * 0.55);
-  return hits.filter((h) => h.score >= relativeFloor);
+  const competitive = hits.filter((h) => h.score >= relativeFloor || h.headingScore >= 0.65);
+  return competitive.length > 0 ? competitive : hits;
 }
 
 /** Find the single best answer sentence and the exact PDF page it lives on. */

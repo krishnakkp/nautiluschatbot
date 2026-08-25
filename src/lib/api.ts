@@ -66,13 +66,15 @@ export class ApiError extends Error {
 async function requestLocalAsk(
   question: string,
   sessionId?: string,
-  categoryIds?: number[]
+  categoryIds?: number[],
+  categoryNames?: string[]
 ): Promise<{ data: AskResponse }> {
   const token = getToken();
   const headers: HeadersInit = { 'Content-Type': 'application/json' };
   if (token) headers['Authorization'] = `Bearer ${token}`;
 
   const ids = (categoryIds ?? []).map(Number).filter((n) => n > 0);
+  const names = (categoryNames ?? []).map(String).filter(Boolean);
 
   const res = await fetch('/api/chat/ask', {
     method: 'POST',
@@ -82,6 +84,7 @@ async function requestLocalAsk(
       ...(sessionId && { session_id: sessionId }),
       ...(ids.length === 1 ? { category_id: ids[0] } : {}),
       ...(ids.length > 0 ? { category_ids: ids } : {}),
+      ...(names.length > 0 ? { category_names: names } : {}),
     }),
   });
 
@@ -318,10 +321,10 @@ export const api = {
 
   // Chat
   chat: {
-    ask: (question: string, sessionId?: string, categoryIds?: number[]) =>
+    ask: (question: string, sessionId?: string, categoryIds?: number[], categoryNames?: string[]) =>
       // Route through Next.js proxy so empty live-API sources can be enriched
       // with a matching PDF until the PHP attribution fix is deployed.
-      requestLocalAsk(question, sessionId, categoryIds),
+      requestLocalAsk(question, sessionId, categoryIds, categoryNames),
     sessions: (page = 1) =>
       request<PaginatedResponse<ChatSession>>('GET', `/chat/sessions?page=${page}`),
     session: (id: string) =>
@@ -435,6 +438,14 @@ export interface ChatSession {
   updated_at: string;
 }
 
+/** One answer section tied to a specific manual (used when no category filter is active). */
+export interface AnswerBlock {
+  answer: string;
+  sources: MessageSource[];
+  document_title?: string;
+  category_name?: string;
+}
+
 export interface ChatMessage {
   id: string;
   session_id: string;
@@ -444,9 +455,15 @@ export interface ChatMessage {
   is_answered?: number;
   created_at: string;
   sources?: MessageSource[];
+  /** Per-manual replies when searching all categories. */
+  answer_blocks?: AnswerBlock[];
   user_name?: string;
   user_email?: string;
   category_name?: string;
+  /** Categories selected when this user question was asked (display labels). */
+  selected_categories?: string[];
+  /** True when this assistant reply followed an edited resubmit of the question. */
+  from_edit?: boolean;
   /** Spelling correction suggestion */
   did_you_mean?: string | null;
   /** Related topics the user may be looking for */
@@ -608,6 +625,8 @@ export interface AskResponse {
   answer: string;
   sources: MessageSource[];
   is_answered: boolean;
+  /** Separate reply sections per relevant manual (no category filter). */
+  answer_blocks?: AnswerBlock[];
   query_id?: number;
   from_cache?: boolean;
   /** Corrected spelling of the query when close */

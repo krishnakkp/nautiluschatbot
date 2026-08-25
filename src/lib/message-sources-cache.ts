@@ -1,4 +1,4 @@
-import type { ChatMessage, MessageSource } from '@/lib/api';
+import type { AnswerBlock, ChatMessage, MessageSource } from '@/lib/api';
 
 const CACHE_KEY = 'nk_assistant_turns_v3';
 const SESSION_CACHE_KEY = 'nk_session_messages_v1';
@@ -7,6 +7,7 @@ type CachedTurn = {
   answer?: string;
   is_answered?: boolean;
   sources: MessageSource[];
+  answer_blocks?: AnswerBlock[];
 };
 
 type TurnCache = Record<string, CachedTurn>;
@@ -32,15 +33,21 @@ function writeCache(cache: TurnCache) {
 
 export function cacheAssistantTurn(
   messageId: string | number,
-  turn: { answer?: string; is_answered?: boolean; sources?: MessageSource[] }
+  turn: {
+    answer?: string;
+    is_answered?: boolean;
+    sources?: MessageSource[];
+    answer_blocks?: AnswerBlock[];
+  }
 ) {
   const key = String(messageId);
-  if (!key || (!turn.answer && !turn.sources?.length)) return;
+  if (!key || (!turn.answer && !turn.sources?.length && !turn.answer_blocks?.length)) return;
   const cache = readCache();
   cache[key] = {
     answer: turn.answer,
     is_answered: turn.is_answered,
     sources: turn.sources ?? [],
+    answer_blocks: turn.answer_blocks,
   };
   writeCache(cache);
 }
@@ -54,7 +61,10 @@ export function getCachedAssistantTurn(messageId: string | number): CachedTurn |
   const key = String(messageId);
   if (!key) return null;
   const cached = readCache()[key];
-  return cached && Array.isArray(cached.sources) && cached.sources.length > 0 ? cached : null;
+  if (!cached) return null;
+  const hasBlocks = Array.isArray(cached.answer_blocks) && cached.answer_blocks.length > 0;
+  const hasSources = Array.isArray(cached.sources) && cached.sources.length > 0;
+  return hasBlocks || hasSources ? cached : null;
 }
 
 function isNotFoundAnswer(answer?: string): boolean {
@@ -104,6 +114,7 @@ export function applyCachedTurnToMessages<
     answer?: string;
     is_answered?: number | boolean;
     sources?: MessageSource[];
+    answer_blocks?: AnswerBlock[];
   }
 >(messages: T[]): T[] {
   return messages.map((msg) => {
@@ -117,7 +128,14 @@ export function applyCachedTurnToMessages<
     // cover/TOC page and the ask-time cache has the real content page.
     if (answered && hasServerSources && !isNotFoundAnswer(msg.answer)) {
       if (cached?.sources?.length) {
-        return { ...msg, sources: preferContentPages(msg.sources, cached.sources) };
+        return {
+          ...msg,
+          sources: preferContentPages(msg.sources, cached.sources),
+          answer_blocks: cached.answer_blocks?.length ? cached.answer_blocks : msg.answer_blocks,
+        };
+      }
+      if (cached?.answer_blocks?.length) {
+        return { ...msg, answer_blocks: cached.answer_blocks };
       }
       return msg;
     }
@@ -134,6 +152,7 @@ export function applyCachedTurnToMessages<
       answer: cached.answer ?? msg.answer,
       is_answered: cachedAnswered ? 1 : 0,
       sources: cached.sources,
+      answer_blocks: cached.answer_blocks?.length ? cached.answer_blocks : msg.answer_blocks,
     };
   });
 }

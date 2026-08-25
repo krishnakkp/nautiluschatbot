@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { useAuth } from '@/lib/auth';
 import {
-  api, ApiError, ChatSession, ChatMessage, MessageSource, FAQ, Category,
+  api, ApiError, ChatSession, ChatMessage, MessageSource, FAQ, Category, AnswerBlock,
   buildSourcePdfUrl, getSourceFileName, getSourcePageLabel,
 } from '@/lib/api';
 import {
@@ -17,6 +17,7 @@ import {
 import {
   Send, Plus, Trash2, Book, MessageSquare, LogOut, ChevronRight,
   Search, FileText, AlertTriangle, CheckCircle, Sparkles, X,
+  Pencil, CornerDownRight,
 } from 'lucide-react';
 import { Logo } from '@/components/Logo';
 
@@ -116,10 +117,84 @@ export function normalizeSessionId(id: string | number | null | undefined): stri
   return id == null ? '' : String(id);
 }
 
+/** Stable local clock time for chat bubbles (avoids Invalid Date / UTC mismatch). */
+function formatMessageTime(iso?: string): string {
+  if (!iso) return '';
+  let raw = String(iso).trim();
+  // MySQL / PHP datetimes are usually UTC without a Z — treat them as UTC.
+  if (
+    /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}/.test(raw) &&
+    !/[zZ]|[+-]\d{2}:?\d{2}$/.test(raw)
+  ) {
+    raw = `${raw.replace(' ', 'T')}Z`;
+  }
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString(undefined, {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+}
+
 type ChatWorkspaceProps = {
   /** Session id from URL (`/chat/[id]`). Null/undefined = new chat at `/chat`. */
   sessionId?: string | null;
 };
+
+/** Keep category chips / ask-time labels after session reload from API. */
+function mergeUserAskMetaFromCache(
+  serverMessages: ChatMessage[],
+  cached: ChatMessage[] | null
+): ChatMessage[] {
+  if (!cached?.length) return serverMessages;
+
+  const cachedUsers = cached.filter((m) => m.role === 'user');
+  const cachedAssistants = cached.filter((m) => m.role === 'assistant');
+  let userIdx = 0;
+  let assistantIdx = 0;
+
+  return serverMessages.map((msg) => {
+    if (msg.role === 'user') {
+      const cachedUser = cachedUsers[userIdx++];
+      if (!cachedUser) return msg;
+
+      const sameQuestion =
+        (msg.question || '').trim().toLowerCase() ===
+        (cachedUser.question || '').trim().toLowerCase();
+      if (!sameQuestion) return msg;
+
+      return {
+        ...msg,
+        selected_categories: cachedUser.selected_categories ?? msg.selected_categories,
+        category_name: cachedUser.category_name ?? msg.category_name,
+        created_at: cachedUser.created_at || msg.created_at,
+      };
+    }
+
+    if (msg.role === 'assistant') {
+      const cachedAsst = cachedAssistants[assistantIdx++];
+      if (!cachedAsst) return msg;
+      return {
+        ...msg,
+        // Prefer the BFF answer/sources shown live — PHP may still have the old LLM text.
+        answer: cachedAsst.answer?.trim() ? cachedAsst.answer : msg.answer,
+        sources:
+          cachedAsst.sources && cachedAsst.sources.length > 0 ? cachedAsst.sources : msg.sources,
+        is_answered:
+          cachedAsst.is_answered != null ? cachedAsst.is_answered : msg.is_answered,
+        created_at: cachedAsst.created_at || msg.created_at,
+        from_edit: cachedAsst.from_edit ?? msg.from_edit,
+        answer_blocks: msg.answer_blocks?.length
+          ? msg.answer_blocks
+          : cachedAsst.answer_blocks,
+      };
+    }
+
+    return msg;
+  });
+}
 
 export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
   const { user, logout, loading: authLoading } = useAuth();
@@ -141,8 +216,11 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
   const [showFaqs, setShowFaqs] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sessionSearch, setSessionSearch] = useState('');
+  /** When set, next send replaces this user message + everything after it (edit flow). */
+  const [editingUserMessageId, setEditingUserMessageId] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const sessionLoadGen = useRef(0);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
 
   const filteredSessions = useMemo(() => {
     const q = sessionSearch.trim().toLowerCase();
@@ -228,6 +306,8 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
     if (!activeSession) {
       sessionLoadGen.current += 1;
       setMessages([]);
+      setSelectedCats([]);
+      setEditingUserMessageId(null);
       setLoadingSession(false);
       return;
     }
@@ -249,8 +329,9 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
         const r = await api.chat.session(activeSession);
         if (cancelled || loadGen !== sessionLoadGen.current) return;
         const loaded = applyCachedTurnToMessages(r.data.messages);
-        setMessages(loaded);
-        cacheSessionMessages(activeSession, loaded);
+        const withAskMeta = mergeUserAskMetaFromCache(loaded, cached);
+        setMessages(withAskMeta);
+        cacheSessionMessages(activeSession, withAskMeta);
       } catch {
         if (cancelled || loadGen !== sessionLoadGen.current) return;
         if (cached?.length) setMessages(cached);
@@ -297,6 +378,9 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
   }
 
   function newSession() {
+    setSelectedCats([]);
+    setEditingUserMessageId(null);
+    setQuestion('');
     if (!activeSession) {
       setMessages([]);
       return;
@@ -319,10 +403,27 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
     const text = (q ?? question).trim();
     if (!text || asking) return;
 
+    const isEditResubmit = Boolean(editingUserMessageId);
+    const editTargetId = editingUserMessageId;
+
     setQuestion('');
+    setEditingUserMessageId(null);
     setAsking(true);
     setStreamingId(null);
     setAskStatus(ASK_STATUS_STEPS[0]);
+
+    const askedAt = new Date().toISOString();
+    const askedCategoryLabels = categoriesWithPdfs
+      .filter((c) => selectedCats.includes(c.id))
+      .map((c) => categoryChipLabel(c));
+
+    // Edit: drop the original question and everything after it, then ask again.
+    if (editTargetId) {
+      setMessages((prev) => {
+        const idx = prev.findIndex((m) => m.id === editTargetId);
+        return idx >= 0 ? prev.slice(0, idx) : prev;
+      });
+    }
 
     const tempId = newMessageId('temp');
     setMessages((prev) => [
@@ -333,7 +434,9 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
         user_id: user!.id,
         role: 'user',
         question: text,
-        created_at: new Date().toISOString(),
+        created_at: askedAt,
+        selected_categories: askedCategoryLabels.length > 0 ? askedCategoryLabels : undefined,
+        category_name: askedCategoryLabels.length > 0 ? askedCategoryLabels.join(', ') : undefined,
       } as ChatMessage,
     ]);
 
@@ -345,7 +448,8 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
         r = await api.chat.ask(
           text,
           activeSession ?? undefined,
-          selectedCats.length > 0 ? selectedCats : undefined
+          selectedCats.length > 0 ? selectedCats : undefined,
+          askedCategoryLabels.length > 0 ? askedCategoryLabels : undefined
         );
       } catch (err) {
         if (
@@ -358,7 +462,8 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
           r = await api.chat.ask(
             text,
             undefined,
-            selectedCats.length > 0 ? selectedCats : undefined
+            selectedCats.length > 0 ? selectedCats : undefined,
+            askedCategoryLabels.length > 0 ? askedCategoryLabels : undefined
           );
         } else {
           throw err;
@@ -370,6 +475,7 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
         message_id,
         answer,
         sources,
+        answer_blocks,
         is_answered,
         did_you_mean,
         looking_for,
@@ -379,25 +485,37 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
       const isNew = !activeSession;
 
       const enrichedSources = Array.isArray(sources) ? [...sources] : [];
+      const enrichedBlocks: AnswerBlock[] = Array.isArray(answer_blocks)
+        ? answer_blocks.filter((b) => b?.answer?.trim())
+        : [];
       const lookingFor = Array.isArray(looking_for)
         ? looking_for
         : Array.isArray(suggestions)
           ? suggestions
           : [];
-      const fullAnswer = typeof answer === 'string' ? answer : '';
-      const answeredFlag = is_answered || enrichedSources.length > 0 ? 1 : 0;
+      const fullAnswer =
+        enrichedBlocks.length > 0
+          ? enrichedBlocks.map((b) => b.answer).join('\n\n')
+          : typeof answer === 'string'
+            ? answer
+            : '';
+      const answeredFlag =
+        is_answered || enrichedSources.length > 0 || enrichedBlocks.length > 0 ? 1 : 0;
       const assistantId = String(message_id);
       assistantIdForCleanup = assistantId;
 
-      if (is_answered || enrichedSources.length > 0) {
+      if (is_answered || enrichedSources.length > 0 || enrichedBlocks.length > 0) {
         cacheAssistantTurn(assistantId, {
           answer: fullAnswer,
-          is_answered: Boolean(is_answered) || enrichedSources.length > 0,
+          is_answered:
+            Boolean(is_answered) || enrichedSources.length > 0 || enrichedBlocks.length > 0,
           sources: enrichedSources,
+          answer_blocks: enrichedBlocks.length > 0 ? enrichedBlocks : undefined,
         });
       }
 
       // Insert assistant shell, then stream the text (ChatGPT-style).
+      const answeredAt = new Date().toISOString();
       setAskStatus('Writing your answer…');
       setStreamingId(assistantId);
       setMessages((prev) => {
@@ -409,7 +527,9 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
             session_id: sid,
             role: 'user',
             question: text,
-            created_at: new Date().toISOString(),
+            created_at: askedAt,
+            selected_categories: askedCategoryLabels.length > 0 ? askedCategoryLabels : undefined,
+            category_name: askedCategoryLabels.length > 0 ? askedCategoryLabels.join(', ') : undefined,
           } as ChatMessage,
           {
             id: assistantId,
@@ -418,19 +538,31 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
             answer: '',
             sources: [],
             is_answered: answeredFlag,
+            from_edit: isEditResubmit || undefined,
             did_you_mean: null,
             looking_for: [],
             suggestions: [],
-            created_at: new Date().toISOString(),
+            created_at: answeredAt,
           } as ChatMessage,
         ];
       });
 
       await streamAnswerText(
-        fullAnswer,
+        enrichedBlocks.length > 1 ? '' : fullAnswer,
         (partial) => {
+          if (enrichedBlocks.length > 1) return;
           setMessages((prev) =>
-            prev.map((m) => (m.id === assistantId ? { ...m, answer: partial } : m))
+            prev.map((m) =>
+              m.id === assistantId
+                ? {
+                    ...m,
+                    answer: partial,
+                    ...(enrichedBlocks.length === 1 && partial === fullAnswer
+                      ? { answer_blocks: enrichedBlocks, sources: enrichedSources }
+                      : {}),
+                  }
+                : m
+            )
           );
         },
         () => cancelled
@@ -443,7 +575,10 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
                 ...m,
                 answer: fullAnswer,
                 sources: enrichedSources,
+                answer_blocks: enrichedBlocks.length > 0 ? enrichedBlocks : undefined,
                 is_answered: answeredFlag,
+                from_edit: isEditResubmit || m.from_edit,
+                created_at: answeredAt,
                 did_you_mean: did_you_mean || null,
                 looking_for: lookingFor,
                 suggestions: lookingFor,
@@ -674,6 +809,29 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
               isStreaming={streamingId === msg.id}
               onSuggest={(q) => sendQuestion(q)}
               suggestingDisabled={asking}
+              onEditQuestion={
+                asking
+                  ? undefined
+                  : (m) => {
+                      setQuestion(m.question || '');
+                      setEditingUserMessageId(m.id);
+                      // Restore categories that were used for that ask, when possible.
+                      if (m.selected_categories?.length) {
+                        const labels = new Set(
+                          m.selected_categories.map((s) => s.toLowerCase())
+                        );
+                        const ids = categoriesWithPdfs
+                          .filter(
+                            (c) =>
+                              labels.has(categoryChipLabel(c).toLowerCase()) ||
+                              labels.has(c.name.toLowerCase())
+                          )
+                          .map((c) => c.id);
+                        if (ids.length) setSelectedCats(ids);
+                      }
+                      requestAnimationFrame(() => inputRef.current?.focus());
+                    }
+              }
             />
           ))}
 
@@ -716,6 +874,12 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
                 <p className="text-[10px] font-semibold uppercase tracking-[0.14em] text-white/40">
                 Categories
                 </p>
+                {selectedCats.length > 0 && (
+                  <p className="text-[11px] text-amber-200/80">
+                    Filter on — only PDFs in the selected categor
+                    {selectedCats.length === 1 ? 'y' : 'ies'} are searched. Click again to clear.
+                  </p>
+                )}
                 <div
                   className="flex flex-wrap gap-2"
                   role="group"
@@ -758,31 +922,52 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
                 </div>
               </div>
             )}
-            <div className="flex gap-3 items-end">
-              <textarea
-                className="flex-1 bg-white/5 border border-white/20 rounded-xl px-4 py-3 text-sm text-white placeholder:text-white/40 resize-none focus:outline-none focus:ring-2 focus:ring-brand-accent focus:border-transparent max-h-36"
-                placeholder={
-                  selectedCategoryNames.length > 0
-                    ? `Ask about ${selectedCategoryNames.join(', ')}…`
-                    : 'e.g. enclosed space entry, hot work permit, bunkering, mooring…'
-                }
-                rows={1}
-                value={question}
-                onChange={(e) => setQuestion(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault();
-                    sendQuestion();
+            <div className="flex flex-col gap-2">
+              {editingUserMessageId && (
+                <div className="flex items-center justify-between rounded-lg border border-brand-accent/40 bg-brand-accent/10 px-3 py-1.5 text-xs text-white/80">
+                  <span className="flex items-center gap-1.5">
+                    <Pencil className="w-3 h-3 text-brand-accent" />
+                    Editing question — send to replace the answer below
+                  </span>
+                  <button
+                    type="button"
+                    className="text-white/50 hover:text-white"
+                    onClick={() => {
+                      setEditingUserMessageId(null);
+                      setQuestion('');
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+              <div className="flex gap-3 items-end">
+                <textarea
+                  ref={inputRef}
+                  className="flex-1 bg-white/5 border border-white/20 rounded-xl px-4 py-3 text-sm text-white placeholder:text-white/40 resize-none focus:outline-none focus:ring-2 focus:ring-brand-accent focus:border-transparent max-h-36"
+                  placeholder={
+                    selectedCategoryNames.length > 0
+                      ? `Ask about ${selectedCategoryNames.join(', ')}…`
+                      : 'Select categories and ask a question…'
                   }
-                }}
-              />
-              <button
-                onClick={() => sendQuestion()}
-                disabled={!question.trim() || asking}
-                className="btn-primary p-3 rounded-xl flex-shrink-0"
-              >
-                <Send className="w-4 h-4" />
-              </button>
+                  rows={1}
+                  value={question}
+                  onChange={(e) => setQuestion(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      sendQuestion();
+                    }
+                  }}
+                />
+                <button
+                  onClick={() => sendQuestion()}
+                  disabled={!question.trim() || asking}
+                  className="btn-primary p-3 rounded-xl flex-shrink-0"
+                >
+                  <Send className="w-4 h-4" />
+                </button>
+              </div>
             </div>
           </div>
           <p className="text-xs text-white/40 text-center mt-2">
@@ -822,19 +1007,54 @@ function MessageBubble({
   isStreaming = false,
   onSuggest,
   suggestingDisabled = false,
+  onEditQuestion,
 }: {
   msg: ChatMessage;
   isStreaming?: boolean;
   onSuggest?: (question: string) => void;
   suggestingDisabled?: boolean;
+  onEditQuestion?: (msg: ChatMessage) => void;
 }) {
   const [submitDone, setSubmitDone] = useState(false);
 
   if (msg.role === 'user') {
+    const cats =
+      msg.selected_categories?.filter(Boolean) ||
+      (msg.category_name
+        ? msg.category_name.split(',').map((s) => s.trim()).filter(Boolean)
+        : []);
+
     return (
-      <div className="flex justify-end gap-3">
-        <div className="bg-white text-brand rounded-2xl rounded-tr-none px-4 py-3 max-w-2xl text-sm">
-          {msg.question}
+      <div className="flex justify-end gap-3 group">
+        <div className="max-w-2xl space-y-1.5 text-right">
+          <div className="flex items-start justify-end gap-2">
+            {onEditQuestion && (
+              <button
+                type="button"
+                title="Edit question"
+                disabled={suggestingDisabled}
+                onClick={() => onEditQuestion(msg)}
+                className="mt-1 p-1.5 rounded-lg text-white/35 hover:text-white hover:bg-white/10 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity disabled:opacity-30"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+              </button>
+            )}
+            <div className="bg-white text-brand rounded-2xl rounded-tr-none px-4 py-3 text-sm text-left inline-block">
+              {msg.question}
+            </div>
+          </div>
+          {cats.length > 0 && (
+            <div className="flex flex-wrap items-center justify-end gap-2 px-0.5">
+              {cats.map((cat) => (
+                <span
+                  key={cat}
+                  className="rounded-full border border-white/25 bg-white/10 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-white/70"
+                >
+                  {cat}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     );
@@ -847,6 +1067,8 @@ function MessageBubble({
     .filter((s) => s.toLowerCase() !== (didYouMean || '').toLowerCase())
     .slice(0, 4);
   const showSuggestions = Boolean(didYouMean || lookingFor.length > 0) && !isStreaming;
+  const answerBlocks = (msg.answer_blocks ?? []).filter((b) => b.answer?.trim());
+  const useAnswerBlocks = answerBlocks.length > 0 && !isStreaming;
 
   return (
     <div className="flex gap-3">
@@ -854,31 +1076,87 @@ function MessageBubble({
         <img src="/white-logo.webp" alt="" className="w-5 h-5 object-contain" />
       </div>
       <div className="flex-1 max-w-2xl space-y-2">
-        <div
-          className={`rounded-2xl rounded-tl-none px-4 py-3 text-sm border ${
-            msg.is_answered === 0 && !isStreaming
-              ? 'bg-amber-500/10 border-amber-500/30'
-              : 'bg-brand-light border-white/10'
-          }`}
-        >
-          {msg.is_answered === 0 && !isStreaming && !/^error:/i.test(msg.answer || '') && !/session expired/i.test(msg.answer || '') && (
-            <div className="flex items-center gap-1.5 text-amber-300 text-xs font-medium mb-2">
-              <AlertTriangle className="w-3.5 h-3.5" />
-              {/selected categor/i.test(msg.answer || '')
-                ? 'Not found in selected category'
-                : 'Not found in documents'}
-            </div>
-          )}
-          <p className="text-white/90 leading-relaxed whitespace-pre-wrap">
-            {msg.answer}
-            {isStreaming && (
-              <span
-                className="inline-block w-1.5 h-4 ml-0.5 align-text-bottom bg-brand-accent/90 animate-pulse"
-                aria-hidden
-              />
-            )}
+        {msg.from_edit && !isStreaming && (
+          <p className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wide text-brand-accent/90">
+            <CornerDownRight className="w-3.5 h-3.5" />
+            Updated after edit
           </p>
-        </div>
+        )}
+        {useAnswerBlocks ? (
+          <div className="space-y-4">
+            {answerBlocks.map((block, idx) => (
+              <div key={`${idx}-${block.document_title ?? 'block'}`} className="space-y-2">
+                <p className="text-[11px] font-medium uppercase tracking-wide text-white/45">
+                  Answer {idx + 1}
+                  {block.document_title ? ` · ${block.document_title}` : ''}
+                  {block.category_name ? ` (${block.category_name})` : ''}
+                </p>
+                <div className="rounded-2xl rounded-tl-none px-4 py-3 text-sm border bg-brand-light border-white/10">
+                  <p className="text-white/90 leading-relaxed whitespace-pre-wrap">{block.answer}</p>
+                </div>
+                {block.sources && block.sources.length > 0 && (
+                  <div className="space-y-1.5">
+                    <p className="text-[11px] font-medium uppercase tracking-wide text-white/40">
+                      Related PDFs
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {block.sources.map((src, i) => (
+                        <SourceBadge
+                          key={`${src.fileId ?? src.document_id ?? i}-${src.pageNumber ?? src.page_number ?? i}`}
+                          source={src}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        ) : (
+          <>
+            <div
+              className={`rounded-2xl rounded-tl-none px-4 py-3 text-sm border ${
+                msg.is_answered === 0 && !isStreaming
+                  ? 'bg-amber-500/10 border-amber-500/30'
+                  : 'bg-brand-light border-white/10'
+              }`}
+            >
+              {msg.is_answered === 0 && !isStreaming && !/^error:/i.test(msg.answer || '') && !/session expired/i.test(msg.answer || '') && (
+                <div className="flex items-center gap-1.5 text-amber-300 text-xs font-medium mb-2">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  {/no relevant results|selected categor/i.test(msg.answer || '')
+                    ? 'No relevant results'
+                    : 'Not found in documents'}
+                </div>
+              )}
+              <p className="text-white/90 leading-relaxed whitespace-pre-wrap">
+                {msg.answer}
+                {isStreaming && (
+                  <span
+                    className="inline-block w-1.5 h-4 ml-0.5 align-text-bottom bg-brand-accent/90 animate-pulse"
+                    aria-hidden
+                  />
+                )}
+              </p>
+            </div>
+
+            {!isStreaming && msg.sources && msg.sources.length > 0 && (
+              <div className="space-y-1.5">
+                <p className="text-[11px] font-medium uppercase tracking-wide text-white/40">
+                  Related PDFs
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {msg.sources.map((src, i) => (
+                    <SourceBadge
+                      key={`${src.fileId ?? src.document_id ?? i}-${src.pageNumber ?? src.page_number ?? i}`}
+                      source={src}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+          </>
+        )}
 
         {showSuggestions && onSuggest && (
           <div className="rounded-xl border border-white/15 bg-white/5 px-3 py-2.5 space-y-2">
@@ -920,22 +1198,6 @@ function MessageBubble({
           </div>
         )}
 
-        {!isStreaming && msg.sources && msg.sources.length > 0 && (
-          <div className="space-y-1.5">
-            <p className="text-[11px] font-medium uppercase tracking-wide text-white/40">
-              Sources
-            </p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {msg.sources.map((src, i) => (
-                <SourceBadge
-                  key={`${src.fileId ?? src.document_id ?? i}-${src.pageNumber ?? src.page_number ?? i}`}
-                  source={src}
-                />
-              ))}
-            </div>
-          </div>
-        )}
-
         {!isStreaming && msg.is_answered === 0 && !submitDone && (
           <button
             onClick={async () => {
@@ -955,9 +1217,9 @@ function MessageBubble({
           </p>
         )}
 
-        {!isStreaming && (
+        {!isStreaming && formatMessageTime(msg.created_at) && (
           <p className="text-xs text-white/30">
-            {new Date(msg.created_at).toLocaleTimeString()}
+            {formatMessageTime(msg.created_at)}
           </p>
         )}
       </div>

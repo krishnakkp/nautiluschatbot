@@ -1,5 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { resolveAssistantTurn } from '@/lib/chat-source-attribution';
+import {
+  resolveAssistantTurn,
+  resolveMultiDocumentReplies,
+  isAnswerRelevantToQuestion,
+  isWeakDefinitionAnswer,
+} from '@/lib/chat-source-attribution';
 import { API_BACKEND_URL } from '@/lib/api-config';
 import {
   buildSuggestionBundle,
@@ -7,9 +12,26 @@ import {
 } from '@/lib/query-suggestions';
 import { getDocumentOverrides } from '@/lib/document-overrides-store';
 import { documentIdsForCategories } from '@/lib/effective-document-categories';
-import { persistCorrectedMessageSources } from '@/lib/persist-message-sources';
+import { persistCorrectedAssistantMessage } from '@/lib/persist-message-sources';
 
 export const dynamic = 'force-dynamic';
+
+/** Same question + categories → same answer within this TTL (stops LLM/PDF race flicker). */
+const ASK_RESULT_TTL_MS = 15 * 60 * 1000;
+type CachedAskResult = {
+  answer: string;
+  is_answered: boolean;
+  sources: unknown[];
+  expires: number;
+};
+const askResultCache = new Map<string, CachedAskResult>();
+
+function askCacheKey(auth: string, question: string, categoryIds?: number[]): string {
+  const userKey = auth.slice(-24);
+  const cats = (categoryIds ?? []).slice().sort((a, b) => a - b).join(',');
+  // v4: require multi-word topics (hot work / enclosed space), not weak singles like "work".
+  return `v4|${userKey}|${cats}|${question.trim().toLowerCase().replace(/\s+/g, ' ')}`;
+}
 
 function parseCategoryIds(body: Record<string, unknown>): number[] | undefined {
   const fromArray = Array.isArray(body?.category_ids)
@@ -23,10 +45,14 @@ function parseCategoryIds(body: Record<string, unknown>): number[] | undefined {
   return ids.length > 0 ? ids : undefined;
 }
 
-function notFoundInSelectedCategoriesMessage(categoryIds: number[]): string {
-  return categoryIds.length <= 1
-    ? 'The given question was not found in the selected category.'
-    : 'The given question was not found in the selected categories.';
+function notFoundInSelectedCategoriesMessage(categoryIds: number[], categoryNames?: string[]): string {
+  const labels =
+    categoryNames && categoryNames.length > 0
+      ? categoryNames.join(', ')
+      : categoryIds.length <= 1
+        ? 'the selected category'
+        : 'the selected categories';
+  return `No relevant results were found in ${labels}. Clear the category filter to search all manuals.`;
 }
 
 function sourceDocumentId(src: unknown): number {
@@ -118,73 +144,130 @@ export async function POST(req: NextRequest) {
   const answer = typeof data.answer === 'string' ? data.answer : '';
   const isAnswered = Boolean(data.is_answered);
   const rawSources = Array.isArray(data.sources) ? data.sources : [];
+  const cacheKey = askCacheKey(auth, question, categoryIds);
+  const cached = askResultCache.get(cacheKey);
 
-  let resolved;
-  try {
-    resolved = await resolveAssistantTurn(
-      auth,
-      question,
-      answer,
-      isAnswered,
-      rawSources,
-      categoryIds
-    );
-  } catch (err) {
-    // Prefer the PHP answer over failing the whole turn on BFF enrichment errors.
-    console.error('[chat/ask] resolveAssistantTurn failed', err);
-    resolved = {
-      answer,
-      is_answered: isAnswered,
-      sources: rawSources,
-    };
+  let resolved: {
+    answer: string;
+    is_answered: boolean;
+    sources: unknown[];
+  } | null = null;
+
+  if (cached && cached.expires > Date.now()) {
+    // Replay only if the cached answer is still a strong definition-style reply.
+    if (
+      !cached.is_answered ||
+      isWeakDefinitionAnswer(cached.answer, question) ||
+      !isAnswerRelevantToQuestion(cached.answer, question, {
+        strict: Boolean(categoryIds?.length),
+      })
+    ) {
+      askResultCache.delete(cacheKey);
+    } else {
+      resolved = {
+        answer: cached.answer,
+        is_answered: cached.is_answered,
+        sources: cached.sources,
+      };
+    }
+  }
+
+  if (!resolved) {
+    try {
+      if (categoryIds?.length) {
+        resolved = await resolveAssistantTurn(
+          auth,
+          question,
+          answer,
+          isAnswered,
+          rawSources,
+          categoryIds
+        );
+      } else {
+        resolved = await resolveMultiDocumentReplies(
+          auth,
+          question,
+          answer,
+          isAnswered,
+          rawSources
+        );
+      }
+    } catch (err) {
+      console.error('[chat/ask] resolveAssistantTurn failed', err);
+      resolved = {
+        answer,
+        is_answered: isAnswered,
+        sources: rawSources,
+      };
+    }
   }
 
   // Enforce category scope: never return out-of-scope answers/sources.
   if (categoryIds) {
     let sources = Array.isArray(resolved.sources) ? resolved.sources : [];
-    if (allowedDocumentIds && allowedDocumentIds.length > 0) {
-      const allow = new Set(allowedDocumentIds);
-      sources = sources.filter((s) => {
-        const id = sourceDocumentId(s);
-        if (id && allow.has(id)) return true;
-        const cat = Number(
-          (s as { category_id?: number; categoryId?: number }).category_id ??
-            (s as { categoryId?: number }).categoryId ??
-            0
-        );
-        return cat > 0 && categoryIds.includes(cat);
-      });
-    }
-    const scopedOk = Boolean(resolved.is_answered) && sources.length > 0;
+    const allow =
+      allowedDocumentIds && allowedDocumentIds.length > 0
+        ? new Set(allowedDocumentIds)
+        : null;
+    sources = sources.filter((s) => {
+      const id = sourceDocumentId(s);
+      if (allow && id && allow.has(id)) return true;
+      const cat = Number(
+        (s as { category_id?: number; categoryId?: number }).category_id ??
+          (s as { categoryId?: number }).categoryId ??
+          0
+      );
+      if (cat > 0 && categoryIds.includes(cat)) return true;
+      // No unverified / other-category PDFs when a filter is active.
+      return false;
+    });
+    const answerText = String(resolved.answer || '');
+    const relevant = isAnswerRelevantToQuestion(answerText, question, { strict: true });
+    const weakDef = isWeakDefinitionAnswer(answerText, question);
+    const scopedOk =
+      Boolean(resolved.is_answered) &&
+      relevant &&
+      !weakDef &&
+      sources.length > 0;
     if (!scopedOk) {
-      data.answer = notFoundInSelectedCategoriesMessage(categoryIds);
+      data.answer = notFoundInSelectedCategoriesMessage(
+        categoryIds,
+        Array.isArray(body?.category_names)
+          ? body.category_names.map((v) => String(v)).filter(Boolean)
+          : undefined
+      );
       data.is_answered = false;
       data.sources = [];
+      delete data.answer_blocks;
     } else {
       data.answer = resolved.answer;
       data.is_answered = true;
       data.sources = sources;
+      delete data.answer_blocks;
     }
   } else {
-    data.answer = resolved.answer;
-    data.is_answered = resolved.is_answered;
-    // Do not re-merge keyword PDF hits — resolved.sources is already ranked/capped.
-    data.sources = Array.isArray(resolved.sources) ? resolved.sources : [];
+    const answerText = String(resolved.answer || '');
+    if (resolved.is_answered && isWeakDefinitionAnswer(answerText, question)) {
+      // Never ship maintenance-only / "limited information" blurbs for "what is…".
+      data.answer = 'I could not find this information in the available documents.';
+      data.is_answered = false;
+      data.sources = [];
+    } else {
+      data.answer = resolved.answer;
+      data.is_answered = resolved.is_answered;
+      data.sources = Array.isArray(resolved.sources) ? resolved.sources : [];
+    }
+    delete data.answer_blocks;
   }
 
-  // Suggest alternatives when the query didn't closely match (or not found).
+  // Suggest alternatives only when we truly failed to answer — and only if relevant.
   const needsSuggestions =
     !data.is_answered ||
-    (Array.isArray(data.sources) && data.sources.length === 0) ||
-    /could not find|not found/i.test(String(data.answer || ''));
+    (Array.isArray(data.sources) && data.sources.length === 0 && !data.is_answered);
 
   if (needsSuggestions && question.trim().length >= 3) {
-    const upstreamSuggestions = Array.isArray(data.suggestions)
-      ? data.suggestions.map((s: unknown) => String(s)).filter(Boolean)
-      : [];
     const inputs = await fetchSuggestionInputs(auth, API_BACKEND_URL, categoryIds);
     const topicHints = [
-      ...upstreamSuggestions,
       ...extractTopicHints(Array.isArray(data.sources) ? data.sources : []),
       ...extractTopicHints(rawSources),
     ];
@@ -207,17 +290,25 @@ export async function POST(req: NextRequest) {
     data.suggestions = [];
   }
 
-  // Save the corrected PDF page back to Hostinger so refresh opens the same page.
+  // Cache + persist so repeated asks and refresh stay identical.
+  if (data.is_answered && String(data.answer || '').trim()) {
+    askResultCache.set(cacheKey, {
+      answer: String(data.answer),
+      is_answered: true,
+      sources: Array.isArray(data.sources) ? data.sources : [],
+      expires: Date.now() + ASK_RESULT_TTL_MS,
+    });
+  }
+
   const messageId = Number(data.message_id ?? 0);
   const finalSources = Array.isArray(data.sources) ? data.sources : [];
-  if (messageId > 0 && data.is_answered && finalSources.length > 0) {
-    // Do not block the chat reply on this save.
-    void persistCorrectedMessageSources(
-      messageId,
-      auth,
-      finalSources as Record<string, unknown>[]
-    ).catch((err) => {
-      console.error('[chat/ask] persistCorrectedMessageSources failed', err);
+  if (messageId > 0 && (data.is_answered || finalSources.length > 0)) {
+    void persistCorrectedAssistantMessage(messageId, auth, {
+      answer: typeof data.answer === 'string' ? data.answer : undefined,
+      is_answered: Boolean(data.is_answered),
+      sources: finalSources as Record<string, unknown>[],
+    }).catch((err) => {
+      console.error('[chat/ask] persistCorrectedAssistantMessage failed', err);
     });
   }
 

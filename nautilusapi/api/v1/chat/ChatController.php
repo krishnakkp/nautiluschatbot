@@ -440,6 +440,21 @@ class ChatController {
         }
 
         $this->replaceMessageSources($id, $normalized);
+
+        // Persist BFF-resolved answer so refresh matches the first reply.
+        $answer = Request::post('answer');
+        if (is_string($answer) && trim($answer) !== '') {
+            $answeredRaw = Request::post('is_answered');
+            if ($answeredRaw === null) {
+                $answeredRaw = Request::post('answered');
+            }
+            $isAnswered = filter_var($answeredRaw ?? true, FILTER_VALIDATE_BOOLEAN);
+            Database::execute(
+                'UPDATE chat_messages SET answer = ?, is_answered = ? WHERE id = ?',
+                [trim($answer), $isAnswered ? 1 : 0, $id]
+            );
+        }
+
         Response::success(['sources' => $this->enrichSources($normalized)], 'Sources updated');
     }
 
