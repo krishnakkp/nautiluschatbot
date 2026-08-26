@@ -159,6 +159,10 @@ class ChatController {
                 $cachedSources = $rawCached;
             }
 
+            // Retrieval embeds the question (OpenAI) — Hostinger may drop idle PDO before persist.
+            Database::reconnect();
+            Database::getInstance();
+
             $msgId = $this->persistMessage(
                 $sessionId, $user['id'], $question,
                 $faq['canonical_answer'], $categoryId, 1, 0.99
@@ -214,6 +218,8 @@ class ChatController {
                     ? 'The given question was not found in the selected categories.'
                     : 'The given question was not found in the selected category.')
                 : 'I could not find any relevant information in the knowledge base for your question.';
+            Database::reconnect();
+            Database::getInstance();
             $msgId   = $this->persistMessage($sessionId, $user['id'], $question, $answer, $categoryId, 0, 0.0);
             $queryId = Database::insert(
                 'INSERT INTO unanswered_queries (message_id, user_id, question) VALUES (?, ?, ?)',
@@ -293,6 +299,10 @@ class ChatController {
             Response::error($msg, 503);
             return;
         }
+
+        // LLM + retrieval can exceed Hostinger wait_timeout (~20s). Reopen PDO before writes.
+        Database::reconnect();
+        Database::getInstance();
 
         // ── Step 5: Persist ───────────────────────────────────────
         // Hard guarantee: every document-backed answer includes ≥1 source.
