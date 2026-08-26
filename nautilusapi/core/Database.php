@@ -27,6 +27,12 @@ class Database {
 
         try {
             self::$instance = new PDO($dsn, $db['user'], $db['pass'], $options);
+            // Prefer a longer idle window when the host allows it (Hostinger default ~20s).
+            try {
+                self::$instance->exec('SET SESSION wait_timeout=300, interactive_timeout=300');
+            } catch (Throwable) {
+                // Shared hosting may disallow SESSION timeout changes — ignore.
+            }
         } catch (PDOException $e) {
             if (class_exists('Logger', false)) {
                 try {
@@ -49,33 +55,92 @@ class Database {
         self::$instance = null;
     }
 
+    /** True when MySQL closed the connection (idle timeout / packet / restart). */
+    public static function isGoneAway(Throwable $e): bool {
+        $msg = $e->getMessage();
+        if (stripos($msg, 'server has gone away') !== false) {
+            return true;
+        }
+        if (stripos($msg, 'Lost connection') !== false) {
+            return true;
+        }
+        // PDO MySQL: SQLSTATE HY000 + driver codes 2006 / 2013
+        if ($e instanceof PDOException) {
+            $info = $e->errorInfo ?? null;
+            if (is_array($info) && isset($info[1]) && in_array((int) $info[1], [2006, 2013], true)) {
+                return true;
+            }
+            if (preg_match('/\b(2006|2013)\b/', $msg)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Run a DB operation; on "gone away", reconnect once and retry.
+     *
+     * @template T
+     * @param callable(): T $fn
+     * @return T
+     */
+    private static function withRetry(callable $fn) {
+        try {
+            return $fn();
+        } catch (PDOException $e) {
+            if (!self::isGoneAway($e)) {
+                throw $e;
+            }
+            if (class_exists('Logger', false)) {
+                try {
+                    Logger::warn('DB gone away — reconnecting and retrying once: ' . $e->getMessage());
+                } catch (Throwable) {
+                    // ignore
+                }
+            }
+            self::reconnect();
+            return $fn();
+        }
+    }
+
     public static function query(string $sql, array $params = []): array {
-        $stmt = self::getInstance()->prepare($sql);
-        $stmt->execute($params);
-        return $stmt->fetchAll();
+        return self::withRetry(function () use ($sql, $params) {
+            $stmt = self::getInstance()->prepare($sql);
+            $stmt->execute($params);
+            return $stmt->fetchAll();
+        });
     }
 
     public static function queryOne(string $sql, array $params = []): ?array {
-        $stmt = self::getInstance()->prepare($sql);
-        $stmt->execute($params);
-        $row = $stmt->fetch();
-        return $row ?: null;
+        return self::withRetry(function () use ($sql, $params) {
+            $stmt = self::getInstance()->prepare($sql);
+            $stmt->execute($params);
+            $row = $stmt->fetch();
+            return $row ?: null;
+        });
     }
 
     public static function execute(string $sql, array $params = []): int {
-        $stmt = self::getInstance()->prepare($sql);
-        $stmt->execute($params);
-        return $stmt->rowCount();
+        return self::withRetry(function () use ($sql, $params) {
+            $stmt = self::getInstance()->prepare($sql);
+            $stmt->execute($params);
+            return $stmt->rowCount();
+        });
     }
 
     public static function insert(string $sql, array $params = []): string {
-        $stmt = self::getInstance()->prepare($sql);
-        $stmt->execute($params);
-        return self::getInstance()->lastInsertId();
+        return self::withRetry(function () use ($sql, $params) {
+            $pdo  = self::getInstance();
+            $stmt = $pdo->prepare($sql);
+            $stmt->execute($params);
+            return $pdo->lastInsertId();
+        });
     }
 
     public static function beginTransaction(): void {
-        self::getInstance()->beginTransaction();
+        self::withRetry(function () {
+            self::getInstance()->beginTransaction();
+        });
     }
 
     public static function commit(): void {
@@ -83,6 +148,9 @@ class Database {
     }
 
     public static function rollback(): void {
-        self::getInstance()->rollBack();
+        $pdo = self::$instance;
+        if ($pdo !== null && $pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
     }
 }

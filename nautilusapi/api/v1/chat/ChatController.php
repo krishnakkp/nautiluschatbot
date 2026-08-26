@@ -1263,6 +1263,10 @@ class ChatController {
             return [];
         }
 
+        // OpenAI embed can exceed Hostinger wait_timeout; reopen before vector SELECTs.
+        Database::reconnect();
+        Database::getInstance();
+
         [$categorySql, $categoryBinds] = $this->categoryFilterSql($categoryIds, $documentIds);
 
         // Score in batches so Hostinger does not OOM loading ~7k JSON vectors at once.
