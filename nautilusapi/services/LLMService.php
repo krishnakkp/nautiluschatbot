@@ -97,6 +97,7 @@ Return STRICT JSON only:
 Rules:
 - Answer the EXACT question the user asked (the specific ask), not a nearby related topic.
 - Write a clear paraphrase a colleague would understand — 2–5 sentences, or a short numbered/lettered list for steps.
+- Separate distinct ideas with a blank line. Put section titles (e.g. "18.18 VERIFICATION…") on their own line before the body.
 - NEVER paste document chrome: titles like "COMPANY OPERATING MANUAL", "SECTION:", "Page Number", "Page X of Y", "Issue No", revision lines, or header/footer banners.
 - NEVER paste long verbatim blocks from the excerpts. Quote at most one short phrase if essential.
 - Every sentence must be supported by the excerpts. Ignore excerpts that only share keywords but do not answer the ask.
@@ -203,10 +204,85 @@ PROMPT;
         $text = preg_replace('/\bPage\s+\d+\s+of\s+\d+\b/iu', '', $text) ?? $text;
         $text = preg_replace('/\bIssue\s+No\s*:?\s*\d+\b/iu', '', $text) ?? $text;
         $text = preg_replace('/\bCOM\s*:\s*\d+\s*:\s*/iu', '', $text) ?? $text;
-        $text = trim(preg_replace('/\s{2,}/u', ' ', $text) ?? $text);
-        // If a section code remains at the start ("4.3 DRUG AND ALCOHOL POLICY The Company…"),
-        // keep the heading only when followed by prose on the same run — normalize spacing.
-        $text = preg_replace('/^(\d+(?:\.\d+){0,3}\s+[A-Z][A-Z0-9\s\/\-&]{3,60})\s+/u', "$1\n\n", $text) ?? $text;
+
+        // Keep line breaks; only collapse spaces/tabs within each line.
+        $lines = preg_split('/\R/u', $text) ?: [];
+        $kept  = [];
+        foreach ($lines as $line) {
+            $line = trim(preg_replace('/[ \t]{2,}/u', ' ', $line) ?? $line);
+            if ($line !== '') {
+                $kept[] = $line;
+            }
+        }
+        $text = implode("\n", $kept);
+
+        return $this->formatAnswerParagraphs($text);
+    }
+
+    /**
+     * Insert blank lines around section titles / list items for readable chat bubbles.
+     */
+    public function formatAnswerParagraphs(string $answer): string {
+        $text = trim($answer);
+        if ($text === '') {
+            return '';
+        }
+
+        // "...purpose. 18.18 VERIFICATION OF … Master must"
+        $text = preg_replace(
+            '/([.!?…])\s+(\d+(?:\.\d+){1,3}\s+[A-Z][A-Z0-9\s\/\-&]{2,90}?)(?=\s+[A-Z][a-z])/u',
+            "$1\n\n$2\n\n",
+            $text
+        ) ?? $text;
+        // Leading / line-start section heading stuck to prose
+        $text = preg_replace(
+            '/^(\d+(?:\.\d+){0,3}\s+[A-Z][A-Z0-9\s\/\-&]{2,90}?)\s+(?=[A-Z][a-z])/mu',
+            "$1\n\n",
+            $text
+        ) ?? $text;
+        // ALL-CAPS heading before sentence-case prose
+        $text = preg_replace(
+            '/([.!?…])\s+([A-Z][A-Z0-9\s\/\-&]{8,90}?)(?=\s+[A-Z][a-z])/u',
+            "$1\n\n$2\n\n",
+            $text
+        ) ?? $text;
+        // Lettered list items
+        $text = preg_replace('/([.!?…:;])\s+([a-z]\))\s+/iu', "$1\n\n$2 ", $text) ?? $text;
+        // Numbered steps after a sentence
+        $text = preg_replace('/([.!?…])\s+(\d{1,2}[.)]\s+)/u', "$1\n\n$2", $text) ?? $text;
+
+        // Soft-wrap long flat paragraphs (~2 sentences each).
+        $paras = preg_split("/\n\n+/u", $text) ?: [$text];
+        $out   = [];
+        foreach ($paras as $para) {
+            $p = trim($para);
+            if ($p === '') {
+                continue;
+            }
+            if (mb_strlen($p) > 280 && strpos($p, "\n") === false
+                && preg_match_all('/[^.!?…]+[.!?…]+(?:\s+|$)|[^.!?…]+$/u', $p, $m)
+                && count($m[0]) >= 3
+            ) {
+                $chunks = [];
+                $sents  = array_values(array_filter(array_map('trim', $m[0])));
+                for ($i = 0; $i < count($sents); $i += 2) {
+                    $chunks[] = trim(implode(' ', array_slice($sents, $i, 2)));
+                }
+                $out[] = implode("\n\n", array_filter($chunks));
+            } else {
+                $out[] = $p;
+            }
+        }
+        $text = implode("\n\n", $out);
+
+        $lines = preg_split('/\R/u', $text) ?: [];
+        $lines = array_map(
+            fn($l) => trim(preg_replace('/[ \t]{2,}/u', ' ', $l) ?? $l),
+            $lines
+        );
+        $text = implode("\n", $lines);
+        $text = preg_replace("/\n{3,}/u", "\n\n", $text) ?? $text;
+
         return trim($text);
     }
 

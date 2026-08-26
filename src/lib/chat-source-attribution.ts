@@ -743,16 +743,77 @@ export function sanitizeChatAnswer(answer: string): string {
   text = text.replace(/\b(?:COM|SOM|SMA|HSEM|CTOM|OTOM)\s*:\s*\d+\s*:\s*/gi, '');
   text = text.replace(/\bUNCONTROLLED(?:\s+COPY)?,?\s*IF\s+PRINTED\b/gi, '');
   text = text.replace(/\bELECTRONIC\s+COPY\b/gi, '');
-  text = text.replace(/\s{2,}/g, ' ').trim();
 
-  // Drop leading chrome-only residue
+  // Drop chrome-only lines; keep intentional line breaks (do NOT flatten \n to spaces).
   const lines = text
-    .split(/\n+/)
-    .map((l) => l.trim())
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map((l) => l.replace(/[ \t]{2,}/g, ' ').trim())
     .filter((l) => l && !isBoilerplateLine(l));
-  text = lines.join('\n').replace(/\s{2,}/g, ' ').trim();
+  text = lines.join('\n').trim();
 
-  return text;
+  return formatAnswerParagraphs(text);
+}
+
+/**
+ * Insert blank lines around section titles / list items so chat bubbles are readable.
+ * UI uses whitespace-pre-wrap, so \n\n becomes real paragraph gaps.
+ */
+export function formatAnswerParagraphs(answer: string): string {
+  let text = String(answer || '').trim();
+  if (!text) return '';
+
+  text = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+
+  // Numbered section heading mid-prose: "...purpose. 18.18 VERIFICATION OF … Master must"
+  text = text.replace(
+    /([.!?…])\s+(\d+(?:\.\d+){1,3}\s+[A-Z][A-Z0-9 /&\-]{2,90}?)(?=\s+[A-Z][a-z])/g,
+    '$1\n\n$2\n\n'
+  );
+  // Leading section heading stuck to following prose
+  text = text.replace(
+    /^(\d+(?:\.\d+){0,3}\s+[A-Z][A-Z0-9 /&\-]{2,90}?)\s+(?=[A-Z][a-z])/gm,
+    '$1\n\n'
+  );
+  // ALL-CAPS heading (no numbers) before sentence case prose
+  text = text.replace(
+    /([.!?…])\s+([A-Z][A-Z0-9 /&\-]{8,90}?)(?=\s+[A-Z][a-z])/g,
+    '$1\n\n$2\n\n'
+  );
+  // Lettered list items: "…end. a) Next step" or "…end. a) Next"
+  text = text.replace(/([.!?…:;])\s+([a-z]\))\s+/gi, '$1\n\n$2 ');
+  text = text.replace(/(^|\n)\s*([a-z]\))\s+/gim, '$1$2 ');
+  // Numbered steps: "1. Do this. 2. Do that"
+  text = text.replace(/([.!?…])\s+(\d{1,2}[.)]\s+)/g, '$1\n\n$2');
+
+  // Soft-wrap long flat paragraphs (~2 sentences each).
+  text = text
+    .split(/\n\n+/)
+    .map((para) => {
+      const p = para.trim();
+      if (p.length <= 280 || /\n/.test(p)) return p;
+      const sentences = p.match(/[^.!?…]+[.!?…]+(?:\s+|$)|[^.!?…]+$/g);
+      if (!sentences || sentences.length < 3) return p;
+      const chunks: string[] = [];
+      for (let i = 0; i < sentences.length; i += 2) {
+        chunks.push(
+          sentences
+            .slice(i, i + 2)
+            .map((s) => s.trim())
+            .join(' ')
+        );
+      }
+      return chunks.filter(Boolean).join('\n\n');
+    })
+    .join('\n\n');
+
+  return text
+    .split('\n')
+    .map((l) => l.replace(/[ \t]{2,}/g, ' ').trim())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 type PageLocation = {
