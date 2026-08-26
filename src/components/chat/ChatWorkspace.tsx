@@ -413,9 +413,15 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
     setAskStatus(ASK_STATUS_STEPS[0]);
 
     const askedAt = new Date().toISOString();
+    const askedCategoryIds = [...selectedCats];
     const askedCategoryLabels = categoriesWithPdfs
-      .filter((c) => selectedCats.includes(c.id))
+      .filter((c) => askedCategoryIds.includes(c.id))
       .map((c) => categoryChipLabel(c));
+
+    // Reset filter for the next question (this ask already captured the selection).
+    if (askedCategoryIds.length > 0) {
+      setSelectedCats([]);
+    }
 
     // Edit: drop the original question and everything after it, then ask again.
     if (editTargetId) {
@@ -448,7 +454,7 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
         r = await api.chat.ask(
           text,
           activeSession ?? undefined,
-          selectedCats.length > 0 ? selectedCats : undefined,
+          askedCategoryIds.length > 0 ? askedCategoryIds : undefined,
           askedCategoryLabels.length > 0 ? askedCategoryLabels : undefined
         );
       } catch (err) {
@@ -462,7 +468,7 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
           r = await api.chat.ask(
             text,
             undefined,
-            selectedCats.length > 0 ? selectedCats : undefined,
+            askedCategoryIds.length > 0 ? askedCategoryIds : undefined,
             askedCategoryLabels.length > 0 ? askedCategoryLabels : undefined
           );
         } else {
@@ -596,7 +602,7 @@ export function ChatWorkspace({ sessionId = null }: ChatWorkspaceProps) {
         void loadSessions();
       }
 
-      if (!is_answered) loadFaqs(selectedCats.length === 1 ? selectedCats[0] : undefined);
+      if (!is_answered) loadFaqs(askedCategoryIds.length === 1 ? askedCategoryIds[0] : undefined);
     } catch (err: unknown) {
       cancelled = true;
       const apiMsg = err instanceof ApiError ? err.message : err instanceof Error ? err.message : 'Something went wrong';
